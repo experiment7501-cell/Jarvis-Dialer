@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -35,10 +34,10 @@ import androidx.compose.material.icons.automirrored.rounded.CallMissed
 import androidx.compose.material.icons.automirrored.rounded.CallReceived
 import androidx.compose.material.icons.automirrored.rounded.Message
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Contacts
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Dialpad
@@ -48,9 +47,11 @@ import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.SimCard
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarOutline
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -71,33 +72,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.ui.theme.JarvisAmber
-import com.example.ui.theme.JarvisAmberDark
-import com.example.ui.theme.JarvisAmberSoft
-import com.example.ui.theme.JarvisEmerald
-import com.example.ui.theme.JarvisEmeraldDark
-import com.example.ui.theme.JarvisEmeraldSoft
-import com.example.ui.theme.JarvisTerracotta
-import com.example.ui.theme.JarvisTerracottaDark
-import com.example.ui.theme.JarvisTerracottaSoft
+import com.example.ui.theme.JarvisTheme
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.PlusJakartaSansFamily
-import com.example.ui.theme.SculptedClayBorder
-import com.example.ui.theme.SculptedClayHighlight
-import com.example.ui.theme.SculptedClaySurface
-import com.example.ui.theme.WarmCottonCanvas
-import com.example.ui.theme.WarmCottonRecessed
-import com.example.ui.theme.WarmSlateCharcoal
-import com.example.ui.theme.WarmTaupeMuted
-import com.example.ui.theme.WarmUmberSecondary
+import com.rupam.jarvis.phone.DeviceTelephonyProfile
 import com.rupam.jarvis.phone.data.BlockedNumberEntity
 import com.rupam.jarvis.phone.data.CallLogEntity
 import com.rupam.jarvis.phone.data.ContactEntity
@@ -126,7 +114,7 @@ data class FrequentCallerItem(
 )
 
 /**
- * Pure Kotlin Smart Grouping Engine:
+ * Smart Grouping Engine:
  * Partitions call logs into Today, Yesterday, and Earlier buckets, and collapses
  * consecutive calls from the same normalized phone number & call type.
  */
@@ -186,8 +174,8 @@ object SmartRecentsGrouper {
 }
 
 /**
- * Tab 1: Favorites — Google Phone 1:1 layout with Starred 2-column speed-dial grid
- * and auto-ranked "Frequents" section below based on call log frequency.
+ * Tab 1: Favorites — Google Phone layout with Starred 2-column speed-dial grid,
+ * auto-ranked "Frequents" section, adaptive Dual-SIM awareness, and 1-tap device sync empty state.
  */
 @Composable
 fun FavoritesTabScreen(
@@ -195,14 +183,16 @@ fun FavoritesTabScreen(
     callLogs: List<CallLogEntity>,
     contacts: List<ContactEntity>,
     settings: JarvisPhoneSettings,
+    telephonyProfile: DeviceTelephonyProfile,
+    hasContactsPermission: Boolean,
+    onSyncDeviceData: () -> Unit,
     onPlaceCall: (String, Int) -> Unit,
     onOpenContactDetail: (ContactEntity) -> Unit,
     onToggleFavorite: (ContactEntity) -> Unit,
     onAddFavoriteClick: () -> Unit
 ) {
-    val favoriteRows = remember(favorites) {
-        favorites.chunked(2)
-    }
+    val palette = JarvisTheme.colors
+    val favoriteRows = remember(favorites) { favorites.chunked(2) }
 
     val frequents = remember(callLogs, contacts, favorites) {
         val favNorms = favorites.map { it.normalizedNumber.takeLast(10) }.toSet()
@@ -241,18 +231,18 @@ fun FavoritesTabScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "STARRED (${favorites.size})",
+                    text = "FAVORITES (${favorites.size})",
                     fontFamily = PlusJakartaSansFamily,
                     fontWeight = FontWeight.Bold,
                     fontSize = 11.5.sp,
                     letterSpacing = 1.sp,
-                    color = WarmTaupeMuted
+                    color = palette.textMuted
                 )
                 ClayBadgePill(
                     text = "Add",
                     icon = Icons.Rounded.Add,
-                    backgroundColor = JarvisTerracottaSoft,
-                    textColor = JarvisTerracottaDark,
+                    backgroundColor = palette.terracottaSoft,
+                    textColor = palette.terracottaDark,
                     modifier = Modifier
                         .testTag("favorites_add_button")
                         .clickable { onAddFavoriteClick() }
@@ -264,32 +254,46 @@ fun FavoritesTabScreen(
             item(key = "empty_favorites") {
                 SculptedClayCard(
                     modifier = Modifier.fillMaxWidth(),
-                    cornerRadius = 26.dp,
+                    cornerRadius = 24.dp,
                     contentPadding = PaddingValues(28.dp)
                 ) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.StarOutline,
                             contentDescription = "No Favorites",
-                            tint = WarmTaupeMuted,
-                            modifier = Modifier.size(36.dp)
+                            tint = palette.textMuted,
+                            modifier = Modifier.size(38.dp)
                         )
                         Text(
-                            text = "No starred contacts yet",
+                            text = "No favorites yet",
                             fontFamily = PlusJakartaSansFamily,
                             fontWeight = FontWeight.SemiBold,
-                            fontSize = 15.sp,
-                            color = WarmSlateCharcoal
+                            fontSize = 16.sp,
+                            color = palette.textPrimary
                         )
                         Text(
-                            text = "Tap Add or star contacts from the Contacts tab for instant one-tap calling.",
+                            text = if (!hasContactsPermission) {
+                                "Sync your device contacts to display starred people here."
+                            } else {
+                                "Add people you call often for instant one-tap calling."
+                            },
                             fontFamily = PlusJakartaSansFamily,
                             fontSize = 13.sp,
-                            color = WarmUmberSecondary
+                            color = palette.textSecondary,
+                            textAlign = TextAlign.Center
+                        )
+                        TactileClayPillButton(
+                            text = if (!hasContactsPermission) "Sync Device Contacts" else "Add Favorite",
+                            icon = if (!hasContactsPermission) Icons.Rounded.Sync else Icons.Rounded.Add,
+                            containerColor = palette.terracotta,
+                            contentColor = palette.onAccent,
+                            borderColor = palette.terracottaDark,
+                            onClick = if (!hasContactsPermission) onSyncDeviceData else onAddFavoriteClick,
+                            testTag = "empty_favorites_primary_action"
                         )
                     }
                 }
@@ -309,7 +313,7 @@ fun FavoritesTabScreen(
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("favorite_card_${contact.id}"),
-                            cornerRadius = 26.dp,
+                            cornerRadius = 22.dp,
                             onClick = { onOpenContactDetail(contact) },
                             contentPadding = PaddingValues(14.dp)
                         ) {
@@ -320,15 +324,17 @@ fun FavoritesTabScreen(
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = if (telephonyProfile.isDualSim) Arrangement.SpaceBetween else Arrangement.End,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    ClayBadgePill(
-                                        text = "SIM $simSlot",
-                                        backgroundColor = WarmCottonRecessed,
-                                        textColor = WarmUmberSecondary,
-                                        icon = Icons.Rounded.SimCard
-                                    )
+                                    if (telephonyProfile.isDualSim) {
+                                        ClayBadgePill(
+                                            text = "SIM $simSlot",
+                                            backgroundColor = palette.recessed,
+                                            textColor = palette.textSecondary,
+                                            icon = Icons.Rounded.SimCard
+                                        )
+                                    }
                                     IconButton(
                                         onClick = { onToggleFavorite(contact) },
                                         modifier = Modifier.size(30.dp)
@@ -336,7 +342,7 @@ fun FavoritesTabScreen(
                                         Icon(
                                             imageVector = Icons.Rounded.Star,
                                             contentDescription = "Remove Favorite",
-                                            tint = JarvisAmber,
+                                            tint = palette.amber,
                                             modifier = Modifier.size(18.dp)
                                         )
                                     }
@@ -345,7 +351,7 @@ fun FavoritesTabScreen(
                                 AvatarClayMedallion(
                                     name = contact.name,
                                     size = 56.dp,
-                                    accentColor = JarvisTerracotta
+                                    accentColor = palette.terracotta
                                 )
 
                                 Text(
@@ -353,7 +359,7 @@ fun FavoritesTabScreen(
                                     fontFamily = PlusJakartaSansFamily,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 15.sp,
-                                    color = WarmSlateCharcoal,
+                                    color = palette.textPrimary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -362,7 +368,7 @@ fun FavoritesTabScreen(
                                     text = contact.label,
                                     fontFamily = PlusJakartaSansFamily,
                                     fontSize = 11.5.sp,
-                                    color = WarmUmberSecondary,
+                                    color = palette.textSecondary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -370,9 +376,9 @@ fun FavoritesTabScreen(
                                 TactileClayPillButton(
                                     text = "Call",
                                     icon = Icons.Rounded.Call,
-                                    containerColor = JarvisEmeraldSoft,
-                                    contentColor = JarvisEmeraldDark,
-                                    borderColor = JarvisEmerald.copy(alpha = 0.25f),
+                                    containerColor = palette.emeraldSoft,
+                                    contentColor = palette.emeraldDark,
+                                    borderColor = palette.emerald.copy(alpha = 0.25f),
                                     onClick = { onPlaceCall(contact.phoneNumber, simSlot) },
                                     modifier = Modifier.fillMaxWidth()
                                 )
@@ -386,7 +392,6 @@ fun FavoritesTabScreen(
             }
         }
 
-        // Google Phone "FREQUENTS" Section
         if (frequents.isNotEmpty()) {
             item(key = "frequents_header") {
                 Row(
@@ -402,13 +407,13 @@ fun FavoritesTabScreen(
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.5.sp,
                         letterSpacing = 1.sp,
-                        color = WarmTaupeMuted
+                        color = palette.textMuted
                     )
                     Text(
                         text = "Most called",
                         fontFamily = PlusJakartaSansFamily,
                         fontSize = 11.5.sp,
-                        color = WarmUmberSecondary
+                        color = palette.textSecondary
                     )
                 }
             }
@@ -421,7 +426,7 @@ fun FavoritesTabScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("frequent_row_${freq.normalizedNumber}"),
-                    cornerRadius = 22.dp,
+                    cornerRadius = 20.dp,
                     onClick = {
                         val target = freq.matchingContact ?: ContactEntity(
                             id = 0,
@@ -447,7 +452,7 @@ fun FavoritesTabScreen(
                             AvatarClayMedallion(
                                 name = freq.displayName,
                                 size = 44.dp,
-                                accentColor = JarvisEmerald
+                                accentColor = palette.emerald
                             )
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
@@ -455,7 +460,7 @@ fun FavoritesTabScreen(
                                     fontFamily = PlusJakartaSansFamily,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 15.sp,
-                                    color = WarmSlateCharcoal,
+                                    color = palette.textPrimary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -466,14 +471,14 @@ fun FavoritesTabScreen(
                                     Icon(
                                         imageVector = Icons.Rounded.History,
                                         contentDescription = "Frequent Calls",
-                                        tint = WarmUmberSecondary,
+                                        tint = palette.textSecondary,
                                         modifier = Modifier.size(13.dp)
                                     )
                                     Text(
                                         text = "${freq.phoneNumber} • ${freq.callCount} calls",
                                         fontFamily = JetBrainsMonoFamily,
                                         fontSize = 11.5.sp,
-                                        color = WarmUmberSecondary
+                                        color = palette.textSecondary
                                     )
                                 }
                             }
@@ -483,9 +488,9 @@ fun FavoritesTabScreen(
                             icon = Icons.Rounded.Call,
                             contentDescription = "Call ${freq.displayName}",
                             size = 42.dp,
-                            containerColor = JarvisEmeraldSoft,
-                            contentColor = JarvisEmeraldDark,
-                            borderColor = JarvisEmerald.copy(alpha = 0.25f),
+                            containerColor = palette.emeraldSoft,
+                            contentColor = palette.emeraldDark,
+                            borderColor = palette.emerald.copy(alpha = 0.25f),
                             onClick = { onPlaceCall(freq.phoneNumber, freq.simSlot) }
                         )
                     }
@@ -497,9 +502,8 @@ fun FavoritesTabScreen(
 
 /**
  * Tab 2: Recents — Smart Grouped Call History (Today / Yesterday / Earlier)
- * with consecutive call collapsing, filter chips, and Google Phone's full
- * 8-action expandable drawer (Call SIM 1, Call SIM 2, Message, Edit before call,
- * Copy number, Profile/Add contact, Block/Report spam, Delete from history + Play Recording).
+ * with consecutive call collapsing, clean filter chips, adaptive Single/Dual-SIM drawer,
+ * and 1-tap device call log sync empty state.
  */
 @Composable
 fun RecentsTabScreen(
@@ -507,6 +511,9 @@ fun RecentsTabScreen(
     contacts: List<ContactEntity>,
     blockedNumbers: List<BlockedNumberEntity>,
     settings: JarvisPhoneSettings,
+    telephonyProfile: DeviceTelephonyProfile,
+    hasCallLogPermission: Boolean,
+    onSyncDeviceData: () -> Unit,
     onPlaceCall: (String, Int) -> Unit,
     onPlayRecordingId: (Long) -> Unit,
     onOpenContactDetail: (ContactEntity) -> Unit,
@@ -514,6 +521,7 @@ fun RecentsTabScreen(
     onEditNumberBeforeCall: (String) -> Unit,
     onDeleteCallLog: (Long) -> Unit
 ) {
+    val palette = JarvisTheme.colors
     val context = LocalContext.current
     var expandedLogId by remember { mutableStateOf<Long?>(null) }
     var filterType by remember { mutableStateOf("ALL") }
@@ -550,7 +558,7 @@ fun RecentsTabScreen(
             .padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Google Phone Filter Chips (Zero Emojis)
+        // Filter Chips
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -561,15 +569,15 @@ fun RecentsTabScreen(
                 Triple("ALL", "All", null),
                 Triple("MISSED", "Missed", Icons.AutoMirrored.Rounded.CallMissed),
                 Triple("CONTACTS", "Contacts", Icons.Rounded.Person),
-                Triple("AI", "AI Handled", Icons.Rounded.AutoAwesome),
+                Triple("AI", "JARVIS", Icons.Rounded.RecordVoiceOver),
                 Triple("RECORDED", "Recorded", Icons.Rounded.GraphicEq)
             ).forEach { (code, label, icon) ->
                 val selected = filterType == code
                 ClayBadgePill(
                     text = label,
                     icon = icon,
-                    backgroundColor = if (selected) JarvisTerracotta else WarmCottonRecessed,
-                    textColor = if (selected) SculptedClayHighlight else WarmSlateCharcoal,
+                    backgroundColor = if (selected) palette.terracotta else palette.recessed,
+                    textColor = if (selected) palette.onAccent else palette.textPrimary,
                     modifier = Modifier
                         .testTag("recents_filter_$code")
                         .clickable { filterType = code }
@@ -580,33 +588,49 @@ fun RecentsTabScreen(
         if (groupedSections.isEmpty()) {
             SculptedClayCard(
                 modifier = Modifier.fillMaxWidth(),
-                cornerRadius = 26.dp,
+                cornerRadius = 24.dp,
                 contentPadding = PaddingValues(28.dp)
             ) {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.History,
                         contentDescription = "No Call History",
-                        tint = WarmTaupeMuted,
-                        modifier = Modifier.size(36.dp)
+                        tint = palette.textMuted,
+                        modifier = Modifier.size(38.dp)
                     )
                     Text(
-                        text = "No calls in this view",
+                        text = if (callLogs.isEmpty()) "No call history yet" else "No calls in this view",
                         fontFamily = PlusJakartaSansFamily,
                         fontWeight = FontWeight.SemiBold,
-                        fontSize = 15.sp,
-                        color = WarmSlateCharcoal
+                        fontSize = 16.sp,
+                        color = palette.textPrimary
                     )
                     Text(
-                        text = "Incoming, outgoing, and JARVIS AI-screened calls appear here.",
+                        text = if (!hasCallLogPermission && callLogs.isEmpty()) {
+                            "Sync your device call log to view recent incoming, outgoing, and missed calls."
+                        } else {
+                            "Incoming, outgoing, and JARVIS-answered calls will appear here."
+                        },
                         fontFamily = PlusJakartaSansFamily,
                         fontSize = 13.sp,
-                        color = WarmUmberSecondary
+                        color = palette.textSecondary,
+                        textAlign = TextAlign.Center
                     )
+                    if (!hasCallLogPermission && callLogs.isEmpty()) {
+                        TactileClayPillButton(
+                            text = "Sync Device Call Log",
+                            icon = Icons.Rounded.Sync,
+                            containerColor = palette.terracotta,
+                            contentColor = palette.onAccent,
+                            borderColor = palette.terracottaDark,
+                            onClick = onSyncDeviceData,
+                            testTag = "empty_recents_sync_button"
+                        )
+                    }
                 }
             }
         } else {
@@ -623,7 +647,7 @@ fun RecentsTabScreen(
                             fontWeight = FontWeight.Bold,
                             fontSize = 11.sp,
                             letterSpacing = 1.1.sp,
-                            color = WarmTaupeMuted,
+                            color = palette.textMuted,
                             modifier = Modifier.padding(start = 6.dp, top = 6.dp, bottom = 2.dp)
                         )
                     }
@@ -647,7 +671,7 @@ fun RecentsTabScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("recent_call_card_${log.id}"),
-                            cornerRadius = 24.dp,
+                            cornerRadius = 20.dp,
                             onClick = { expandedLogId = if (isExpanded) null else log.id },
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
                         ) {
@@ -666,27 +690,22 @@ fun RecentsTabScreen(
                                             name = log.callerName,
                                             size = 46.dp,
                                             accentColor = when {
-                                                log.callType == "MISSED" || log.callType == "REJECTED" -> JarvisTerracotta
-                                                grouped.anyAiHandled -> JarvisAmberDark
-                                                else -> JarvisEmerald
+                                                log.callType == "MISSED" || log.callType == "REJECTED" -> palette.terracotta
+                                                grouped.anyAiHandled -> palette.amberDark
+                                                else -> palette.emerald
                                             }
                                         )
 
                                         Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                            ) {
-                                                Text(
-                                                    text = if (grouped.count > 1) "$formattedCallerName (${grouped.count})" else formattedCallerName,
-                                                    fontFamily = PlusJakartaSansFamily,
-                                                    fontWeight = FontWeight.Bold,
-                                                    fontSize = 15.sp,
-                                                    color = if (log.callType == "MISSED") JarvisTerracottaDark else WarmSlateCharcoal,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
+                                            Text(
+                                                text = if (grouped.count > 1) "$formattedCallerName (${grouped.count})" else formattedCallerName,
+                                                fontFamily = PlusJakartaSansFamily,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 15.sp,
+                                                color = if (log.callType == "MISSED") palette.terracottaDark else palette.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
 
                                             Row(
                                                 verticalAlignment = Alignment.CenterVertically,
@@ -700,29 +719,32 @@ fun RecentsTabScreen(
                                                     },
                                                     contentDescription = log.callType,
                                                     tint = if (log.callType == "MISSED" || log.callType == "REJECTED") {
-                                                        JarvisTerracotta
+                                                        palette.terracotta
                                                     } else {
-                                                        JarvisEmerald
+                                                        palette.emerald
                                                     },
                                                     modifier = Modifier.size(14.dp)
                                                 )
                                                 Text(
-                                                    text = "$timeStr • SIM ${log.simSlot}",
+                                                    text = if (telephonyProfile.isDualSim) {
+                                                        "$timeStr • SIM ${log.simSlot}"
+                                                    } else {
+                                                        timeStr
+                                                    },
                                                     fontFamily = JetBrainsMonoFamily,
                                                     fontSize = 11.5.sp,
-                                                    color = WarmUmberSecondary
+                                                    color = palette.textSecondary
                                                 )
                                                 if (log.durationSec > 0) {
                                                     Text(
                                                         text = "• ${formatDurationSeconds(log.durationSec)}",
                                                         fontFamily = JetBrainsMonoFamily,
                                                         fontSize = 11.5.sp,
-                                                        color = WarmTaupeMuted
+                                                        color = palette.textMuted
                                                     )
                                                 }
                                             }
 
-                                            // Clean Material Vector Badges (AI Handled & Recording)
                                             if (grouped.anyAiHandled || grouped.recordingId != null || isBlocked) {
                                                 Row(
                                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -730,18 +752,18 @@ fun RecentsTabScreen(
                                                 ) {
                                                     if (grouped.anyAiHandled) {
                                                         ClayBadgePill(
-                                                            text = "JARVIS AI",
-                                                            icon = Icons.Rounded.AutoAwesome,
-                                                            backgroundColor = JarvisTerracottaSoft,
-                                                            textColor = JarvisTerracottaDark
+                                                            text = "JARVIS",
+                                                            icon = Icons.Rounded.RecordVoiceOver,
+                                                            backgroundColor = palette.terracottaSoft,
+                                                            textColor = palette.terracottaDark
                                                         )
                                                     }
                                                     if (grouped.recordingId != null) {
                                                         ClayBadgePill(
                                                             text = "Play Audio",
                                                             icon = Icons.Rounded.PlayArrow,
-                                                            backgroundColor = JarvisAmberSoft,
-                                                            textColor = JarvisAmberDark,
+                                                            backgroundColor = palette.amberSoft,
+                                                            textColor = palette.amberDark,
                                                             modifier = Modifier
                                                                 .testTag("recent_play_recording_badge_${log.id}")
                                                                 .clickable {
@@ -753,8 +775,8 @@ fun RecentsTabScreen(
                                                         ClayBadgePill(
                                                             text = "Blocked",
                                                             icon = Icons.Rounded.Block,
-                                                            backgroundColor = JarvisTerracottaSoft,
-                                                            textColor = JarvisTerracottaDark
+                                                            backgroundColor = palette.terracottaSoft,
+                                                            textColor = palette.terracottaDark
                                                         )
                                                     }
                                                 }
@@ -766,18 +788,18 @@ fun RecentsTabScreen(
                                         icon = Icons.Rounded.Call,
                                         contentDescription = "Call ${log.callerName}",
                                         size = 44.dp,
-                                        containerColor = JarvisEmeraldSoft,
-                                        contentColor = JarvisEmeraldDark,
-                                        borderColor = JarvisEmerald.copy(alpha = 0.25f),
+                                        containerColor = palette.emeraldSoft,
+                                        contentColor = palette.emeraldDark,
+                                        borderColor = palette.emerald.copy(alpha = 0.25f),
                                         onClick = { onPlaceCall(log.phoneNumber, log.simSlot) },
                                         testTag = "recent_quick_call_${log.id}"
                                     )
                                 }
 
-                                // Google Phone Complete Expandable Action Tray (2 rows of 4 actions + number bar)
+                                // Google Phone Complete Expandable Action Tray (adaptive Single vs Dual SIM)
                                 AnimatedVisibility(visible = isExpanded) {
                                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        HorizontalDivider(color = SculptedClayBorder.copy(alpha = 0.65f))
+                                        HorizontalDivider(color = palette.border.copy(alpha = 0.72f))
 
                                         Row(
                                             modifier = Modifier
@@ -791,14 +813,14 @@ fun RecentsTabScreen(
                                                 fontFamily = JetBrainsMonoFamily,
                                                 fontWeight = FontWeight.SemiBold,
                                                 fontSize = 12.sp,
-                                                color = WarmUmberSecondary
+                                                color = palette.textSecondary
                                             )
                                             if (grouped.recordingId != null) {
                                                 ClayBadgePill(
                                                     text = "Open in Vault",
                                                     icon = Icons.Rounded.GraphicEq,
-                                                    backgroundColor = JarvisAmberSoft,
-                                                    textColor = JarvisAmberDark,
+                                                    backgroundColor = palette.amberSoft,
+                                                    textColor = palette.amberDark,
                                                     modifier = Modifier.clickable {
                                                         onPlayRecordingId(grouped.recordingId)
                                                     }
@@ -806,28 +828,36 @@ fun RecentsTabScreen(
                                             }
                                         }
 
-                                        // Row 1: Call SIM 1, Call SIM 2, Send SMS, Edit before call
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.SpaceEvenly,
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            RecentsDrawerActionItem(
-                                                icon = Icons.Rounded.Call,
-                                                label = "Call SIM 1",
-                                                tint = JarvisEmeraldDark,
-                                                onClick = { onPlaceCall(log.phoneNumber, 1) }
-                                            )
-                                            RecentsDrawerActionItem(
-                                                icon = Icons.Rounded.SimCard,
-                                                label = "Call SIM 2",
-                                                tint = JarvisEmeraldDark,
-                                                onClick = { onPlaceCall(log.phoneNumber, 2) }
-                                            )
+                                            if (telephonyProfile.isDualSim) {
+                                                RecentsDrawerActionItem(
+                                                    icon = Icons.Rounded.Call,
+                                                    label = telephonyProfile.carrierForSlot(1).take(10),
+                                                    tint = palette.emeraldDark,
+                                                    onClick = { onPlaceCall(log.phoneNumber, 1) }
+                                                )
+                                                RecentsDrawerActionItem(
+                                                    icon = Icons.Rounded.SimCard,
+                                                    label = telephonyProfile.carrierForSlot(2).take(10),
+                                                    tint = palette.emeraldDark,
+                                                    onClick = { onPlaceCall(log.phoneNumber, 2) }
+                                                )
+                                            } else {
+                                                RecentsDrawerActionItem(
+                                                    icon = Icons.Rounded.Call,
+                                                    label = "Call",
+                                                    tint = palette.emeraldDark,
+                                                    onClick = { onPlaceCall(log.phoneNumber, 1) }
+                                                )
+                                            }
                                             RecentsDrawerActionItem(
                                                 icon = Icons.AutoMirrored.Rounded.Message,
                                                 label = "Send SMS",
-                                                tint = WarmSlateCharcoal,
+                                                tint = palette.textPrimary,
                                                 onClick = {
                                                     try {
                                                         context.startActivity(
@@ -839,12 +869,11 @@ fun RecentsTabScreen(
                                             RecentsDrawerActionItem(
                                                 icon = Icons.Rounded.Dialpad,
                                                 label = "Edit call",
-                                                tint = WarmSlateCharcoal,
+                                                tint = palette.textPrimary,
                                                 onClick = { onEditNumberBeforeCall(log.phoneNumber) }
                                             )
                                         }
 
-                                        // Row 2: Copy number, Contact profile, Block/Spam, Delete history
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.SpaceEvenly,
@@ -853,7 +882,7 @@ fun RecentsTabScreen(
                                             RecentsDrawerActionItem(
                                                 icon = Icons.Rounded.ContentCopy,
                                                 label = "Copy",
-                                                tint = WarmSlateCharcoal,
+                                                tint = palette.textPrimary,
                                                 onClick = {
                                                     copyPhoneNumberToClipboard(context, log.phoneNumber)
                                                 }
@@ -861,7 +890,7 @@ fun RecentsTabScreen(
                                             RecentsDrawerActionItem(
                                                 icon = if (matchingContact != null) Icons.Rounded.Person else Icons.Rounded.PersonAdd,
                                                 label = if (matchingContact != null) "Contact" else "Add",
-                                                tint = WarmSlateCharcoal,
+                                                tint = palette.textPrimary,
                                                 onClick = {
                                                     val target = matchingContact ?: ContactEntity(
                                                         id = 0,
@@ -876,13 +905,13 @@ fun RecentsTabScreen(
                                             RecentsDrawerActionItem(
                                                 icon = Icons.Rounded.Block,
                                                 label = if (isBlocked) "Unblock" else "Block",
-                                                tint = JarvisTerracottaDark,
+                                                tint = palette.terracottaDark,
                                                 onClick = { onBlockOrUnblock(log.phoneNumber, !isBlocked) }
                                             )
                                             RecentsDrawerActionItem(
                                                 icon = Icons.Rounded.DeleteOutline,
                                                 label = "Delete",
-                                                tint = JarvisTerracottaDark,
+                                                tint = palette.terracottaDark,
                                                 onClick = {
                                                     expandedLogId = null
                                                     onDeleteCallLog(log.id)
@@ -934,24 +963,30 @@ private fun RecentsDrawerActionItem(
             fontFamily = PlusJakartaSansFamily,
             fontWeight = FontWeight.SemiBold,
             fontSize = 11.sp,
-            color = tint
+            color = tint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
 
 /**
- * Tab 3: Contacts — A–Z Sticky Section Headers + Right-Edge Alphabet Quick-Jump Scroller
- * + Google Phone "Create new contact" banner row + dynamic SortOrder & NameFormat from Settings.
+ * Tab 3: Contacts — A–Z Sticky Section Headers, Right-Edge Alphabet Quick-Jump Rail,
+ * Google Phone "Create new contact" banner row, dynamic SortOrder & NameFormat,
+ * and clean 1-tap Device Sync empty state.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ContactsTabScreen(
     contacts: List<ContactEntity>,
     settings: JarvisPhoneSettings,
+    hasContactsPermission: Boolean,
+    onSyncDeviceData: () -> Unit,
     onPlaceCall: (String, Int) -> Unit,
     onOpenContactDetail: (ContactEntity) -> Unit,
     onCreateContact: () -> Unit
 ) {
+    val palette = JarvisTheme.colors
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
 
@@ -971,7 +1006,6 @@ fun ContactsTabScreen(
 
     val alphabetLetters = remember(groupedByLetter) { groupedByLetter.keys.toList() }
 
-    // Map each letter to its flat item index in LazyColumn (accounting for index 0 = Create new contact row)
     val letterIndexMap = remember(groupedByLetter) {
         val map = mutableMapOf<String, Int>()
         var idx = 1
@@ -986,7 +1020,7 @@ fun ContactsTabScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(start = 16.dp, end = 34.dp),
+                .padding(start = 16.dp, end = if (alphabetLetters.size > 1) 34.dp else 16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
@@ -1002,14 +1036,14 @@ fun ContactsTabScreen(
                     fontWeight = FontWeight.Bold,
                     fontSize = 11.5.sp,
                     letterSpacing = 1.sp,
-                    color = WarmTaupeMuted
+                    color = palette.textMuted
                 )
 
                 Text(
                     text = "Sorted by ${settings.sortOrder.label.lowercase(Locale.US)}",
                     fontFamily = PlusJakartaSansFamily,
                     fontSize = 11.5.sp,
-                    color = WarmUmberSecondary
+                    color = palette.textSecondary
                 )
             }
 
@@ -1019,15 +1053,14 @@ fun ContactsTabScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(bottom = 116.dp)
             ) {
-                // Google Phone Top Banner: "Create new contact"
                 item(key = "create_new_contact_top_banner") {
                     SculptedClayCard(
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("add_new_contact_button"),
-                        cornerRadius = 22.dp,
-                        containerColor = JarvisTerracottaSoft.copy(alpha = 0.65f),
-                        borderColor = JarvisTerracotta.copy(alpha = 0.35f),
+                        cornerRadius = 20.dp,
+                        containerColor = palette.terracottaSoft.copy(alpha = if (palette.isDark) 0.52f else 0.72f),
+                        borderColor = palette.terracotta.copy(alpha = 0.30f),
                         onClick = onCreateContact,
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
                     ) {
@@ -1039,13 +1072,13 @@ fun ContactsTabScreen(
                                 modifier = Modifier
                                     .size(40.dp)
                                     .clip(CircleShape)
-                                    .background(JarvisTerracotta),
+                                    .background(palette.terracotta),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.PersonAdd,
                                     contentDescription = "Create new contact",
-                                    tint = SculptedClayHighlight,
+                                    tint = palette.onAccent,
                                     modifier = Modifier.size(20.dp)
                                 )
                             }
@@ -1055,13 +1088,63 @@ fun ContactsTabScreen(
                                     fontFamily = PlusJakartaSansFamily,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 15.sp,
-                                    color = JarvisTerracottaDark
+                                    color = palette.terracottaDark
                                 )
                                 Text(
-                                    text = "Save to device & JARVIS speed-dial directory",
+                                    text = "Save to your phone directory",
                                     fontFamily = PlusJakartaSansFamily,
                                     fontSize = 11.5.sp,
-                                    color = WarmUmberSecondary
+                                    color = palette.textSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (contacts.isEmpty()) {
+                    item(key = "empty_contacts_card") {
+                        SculptedClayCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            cornerRadius = 24.dp,
+                            contentPadding = PaddingValues(28.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Contacts,
+                                    contentDescription = "No Contacts",
+                                    tint = palette.textMuted,
+                                    modifier = Modifier.size(38.dp)
+                                )
+                                Text(
+                                    text = "No contacts synced",
+                                    fontFamily = PlusJakartaSansFamily,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 16.sp,
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = if (!hasContactsPermission) {
+                                        "Sync your phone contacts for T9 search, Caller ID, and speed dial."
+                                    } else {
+                                        "Create a contact above or tap Sync to refresh your device directory."
+                                    },
+                                    fontFamily = PlusJakartaSansFamily,
+                                    fontSize = 13.sp,
+                                    color = palette.textSecondary,
+                                    textAlign = TextAlign.Center
+                                )
+                                TactileClayPillButton(
+                                    text = "Sync Device Contacts",
+                                    icon = Icons.Rounded.Sync,
+                                    containerColor = palette.terracotta,
+                                    contentColor = palette.onAccent,
+                                    borderColor = palette.terracottaDark,
+                                    onClick = onSyncDeviceData,
+                                    testTag = "empty_contacts_sync_button"
                                 )
                             }
                         }
@@ -1073,7 +1156,7 @@ fun ContactsTabScreen(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(WarmCottonCanvas.copy(alpha = 0.94f))
+                                .background(palette.canvas.copy(alpha = 0.96f))
                                 .padding(vertical = 4.dp, horizontal = 6.dp)
                         ) {
                             Text(
@@ -1081,7 +1164,7 @@ fun ContactsTabScreen(
                                 fontFamily = PlusJakartaSansFamily,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 13.sp,
-                                color = JarvisTerracottaDark
+                                color = palette.terracottaDark
                             )
                         }
                     }
@@ -1095,7 +1178,7 @@ fun ContactsTabScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("contact_row_${contact.id}"),
-                            cornerRadius = 22.dp,
+                            cornerRadius = 20.dp,
                             onClick = { onOpenContactDetail(contact) },
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp)
                         ) {
@@ -1112,7 +1195,7 @@ fun ContactsTabScreen(
                                     AvatarClayMedallion(
                                         name = contact.name,
                                         size = 44.dp,
-                                        accentColor = JarvisTerracotta
+                                        accentColor = palette.terracotta
                                     )
                                     Column {
                                         Row(
@@ -1124,7 +1207,7 @@ fun ContactsTabScreen(
                                                 fontFamily = PlusJakartaSansFamily,
                                                 fontWeight = FontWeight.Bold,
                                                 fontSize = 15.sp,
-                                                color = WarmSlateCharcoal,
+                                                color = palette.textPrimary,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
@@ -1132,7 +1215,7 @@ fun ContactsTabScreen(
                                                 Icon(
                                                     imageVector = Icons.Rounded.Star,
                                                     contentDescription = "Favorite",
-                                                    tint = JarvisAmber,
+                                                    tint = palette.amber,
                                                     modifier = Modifier.size(14.dp)
                                                 )
                                             }
@@ -1141,7 +1224,7 @@ fun ContactsTabScreen(
                                             text = contact.phoneNumber,
                                             fontFamily = JetBrainsMonoFamily,
                                             fontSize = 12.sp,
-                                            color = WarmUmberSecondary
+                                            color = palette.textSecondary
                                         )
                                     }
                                 }
@@ -1150,9 +1233,9 @@ fun ContactsTabScreen(
                                     icon = Icons.Rounded.Call,
                                     contentDescription = "Call ${contact.name}",
                                     size = 42.dp,
-                                    containerColor = JarvisEmeraldSoft,
-                                    contentColor = JarvisEmeraldDark,
-                                    borderColor = JarvisEmerald.copy(alpha = 0.25f),
+                                    containerColor = palette.emeraldSoft,
+                                    contentColor = palette.emeraldDark,
+                                    borderColor = palette.emerald.copy(alpha = 0.25f),
                                     onClick = {
                                         val sim = if (contact.simPreference in 1..2) contact.simPreference else 1
                                         onPlaceCall(contact.phoneNumber, sim)
@@ -1165,14 +1248,13 @@ fun ContactsTabScreen(
             }
         }
 
-        // Slim Right-Edge A-Z Quick Jump Index Rail
         if (alphabetLetters.size > 1) {
             Column(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .padding(end = 6.dp)
                     .clip(RoundedCornerShape(14.dp))
-                    .background(WarmCottonRecessed.copy(alpha = 0.78f))
+                    .background(palette.recessed.copy(alpha = 0.88f))
                     .padding(vertical = 8.dp, horizontal = 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(3.dp)
@@ -1183,7 +1265,7 @@ fun ContactsTabScreen(
                         fontFamily = PlusJakartaSansFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 10.5.sp,
-                        color = JarvisTerracottaDark,
+                        color = palette.terracottaDark,
                         modifier = Modifier
                             .clip(CircleShape)
                             .clickable {
@@ -1199,9 +1281,8 @@ fun ContactsTabScreen(
 }
 
 /**
- * Full Flagship Contact Detail Profile Bottom Sheet:
- * Shows large monogram medallion, Dual-SIM Call, SMS, Favorite toggle,
- * per-contact call timeline, Edit, Block/Unblock, and Delete.
+ * Contact Detail Profile Bottom Sheet — adaptive Single-SIM / Dual-SIM actions,
+ * call history timeline, block/unblock, edit, and delete.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -1209,6 +1290,7 @@ fun ContactDetailProfileSheet(
     contact: ContactEntity,
     callHistory: List<CallLogEntity>,
     isBlocked: Boolean,
+    telephonyProfile: DeviceTelephonyProfile,
     onDismiss: () -> Unit,
     onPlaceCall: (String, Int) -> Unit,
     onToggleFavorite: (ContactEntity) -> Unit,
@@ -1217,6 +1299,7 @@ fun ContactDetailProfileSheet(
     onToggleBlock: (String, Boolean) -> Unit,
     onPlayRecordingId: (Long) -> Unit
 ) {
+    val palette = JarvisTheme.colors
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val norm = PhoneDataRepository.normalizePhoneDigits(contact.phoneNumber)
@@ -1230,7 +1313,7 @@ fun ContactDetailProfileSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = WarmCottonCanvas,
+        containerColor = palette.canvas,
         modifier = Modifier.testTag("contact_detail_profile_sheet")
     ) {
         Column(
@@ -1241,7 +1324,6 @@ fun ContactDetailProfileSheet(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Header Actions Row (Favorite, Edit, Close)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1253,7 +1335,7 @@ fun ContactDetailProfileSheet(
                             icon = if (contact.isFavorite) Icons.Rounded.Star else Icons.Rounded.StarOutline,
                             contentDescription = "Toggle Favorite",
                             size = 42.dp,
-                            contentColor = if (contact.isFavorite) JarvisAmber else WarmUmberSecondary,
+                            contentColor = if (contact.isFavorite) palette.amber else palette.textSecondary,
                             onClick = { onToggleFavorite(contact) }
                         )
                         CeramicCircleActionButton(
@@ -1266,8 +1348,8 @@ fun ContactDetailProfileSheet(
                         TactileClayPillButton(
                             text = "Save Contact",
                             icon = Icons.Rounded.PersonAdd,
-                            containerColor = JarvisTerracottaSoft,
-                            contentColor = JarvisTerracottaDark,
+                            containerColor = palette.terracottaSoft,
+                            contentColor = palette.terracottaDark,
                             onClick = { onEditContact(contact) }
                         )
                     }
@@ -1283,7 +1365,7 @@ fun ContactDetailProfileSheet(
             AvatarClayMedallion(
                 name = contact.name,
                 size = 84.dp,
-                accentColor = JarvisTerracotta
+                accentColor = palette.terracotta
             )
 
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1292,52 +1374,67 @@ fun ContactDetailProfileSheet(
                     fontFamily = PlusJakartaSansFamily,
                     fontWeight = FontWeight.Bold,
                     fontSize = 23.sp,
-                    color = WarmSlateCharcoal
+                    color = palette.textPrimary
                 )
                 Text(
                     text = contact.phoneNumber,
                     fontFamily = JetBrainsMonoFamily,
                     fontWeight = FontWeight.Medium,
                     fontSize = 15.sp,
-                    color = WarmUmberSecondary
+                    color = palette.textSecondary
                 )
                 Text(
                     text = contact.label,
                     fontFamily = PlusJakartaSansFamily,
                     fontSize = 12.sp,
-                    color = WarmTaupeMuted,
+                    color = palette.textMuted,
                     modifier = Modifier.padding(top = 2.dp)
                 )
             }
 
-            // Primary Dual-SIM Call & SMS Row
+            // Adaptive Call & SMS Action Row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                TactileClayPillButton(
-                    text = "SIM 1",
-                    icon = Icons.Rounded.Call,
-                    containerColor = JarvisEmerald,
-                    contentColor = SculptedClayHighlight,
-                    borderColor = JarvisEmeraldDark,
-                    onClick = {
-                        onDismiss()
-                        onPlaceCall(contact.phoneNumber, 1)
-                    },
-                    modifier = Modifier.weight(1f)
-                )
-                TactileClayPillButton(
-                    text = "SIM 2",
-                    icon = Icons.Rounded.Call,
-                    containerColor = JarvisEmeraldSoft,
-                    contentColor = JarvisEmeraldDark,
-                    onClick = {
-                        onDismiss()
-                        onPlaceCall(contact.phoneNumber, 2)
-                    },
-                    modifier = Modifier.weight(1f)
-                )
+                if (telephonyProfile.isDualSim) {
+                    TactileClayPillButton(
+                        text = telephonyProfile.carrierForSlot(1).take(12),
+                        icon = Icons.Rounded.Call,
+                        containerColor = palette.emerald,
+                        contentColor = palette.onAccent,
+                        borderColor = palette.emeraldDark,
+                        onClick = {
+                            onDismiss()
+                            onPlaceCall(contact.phoneNumber, 1)
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    TactileClayPillButton(
+                        text = telephonyProfile.carrierForSlot(2).take(12),
+                        icon = Icons.Rounded.Call,
+                        containerColor = palette.emeraldSoft,
+                        contentColor = palette.emeraldDark,
+                        onClick = {
+                            onDismiss()
+                            onPlaceCall(contact.phoneNumber, 2)
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                } else {
+                    TactileClayPillButton(
+                        text = "Call",
+                        icon = Icons.Rounded.Call,
+                        containerColor = palette.emerald,
+                        contentColor = palette.onAccent,
+                        borderColor = palette.emeraldDark,
+                        onClick = {
+                            onDismiss()
+                            onPlaceCall(contact.phoneNumber, 1)
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
                 CeramicCircleActionButton(
                     icon = Icons.AutoMirrored.Rounded.Message,
                     contentDescription = "Send SMS",
@@ -1352,10 +1449,9 @@ fun ContactDetailProfileSheet(
                 )
             }
 
-            // Recent Calls Timeline for this Contact
             SculptedClayCard(
                 modifier = Modifier.fillMaxWidth(),
-                cornerRadius = 22.dp,
+                cornerRadius = 20.dp,
                 contentPadding = PaddingValues(14.dp)
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1365,14 +1461,14 @@ fun ContactDetailProfileSheet(
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp,
                         letterSpacing = 1.sp,
-                        color = WarmTaupeMuted
+                        color = palette.textMuted
                     )
                     if (matchingCalls.isEmpty()) {
                         Text(
                             text = "No recent calls logged with ${contact.name}.",
                             fontFamily = PlusJakartaSansFamily,
                             fontSize = 13.sp,
-                            color = WarmUmberSecondary
+                            color = palette.textSecondary
                         )
                     } else {
                         matchingCalls.forEach { call ->
@@ -1393,22 +1489,22 @@ fun ContactDetailProfileSheet(
                                             else -> Icons.AutoMirrored.Rounded.CallMissed
                                         },
                                         contentDescription = call.callType,
-                                        tint = if (call.callType == "MISSED") JarvisTerracotta else JarvisEmerald,
+                                        tint = if (call.callType == "MISSED") palette.terracotta else palette.emerald,
                                         modifier = Modifier.size(16.dp)
                                     )
                                     Column {
                                         Text(
-                                            text = "$dateStr • SIM ${call.simSlot}",
+                                            text = if (telephonyProfile.isDualSim) "$dateStr • SIM ${call.simSlot}" else dateStr,
                                             fontFamily = JetBrainsMonoFamily,
                                             fontSize = 12.sp,
-                                            color = WarmSlateCharcoal
+                                            color = palette.textPrimary
                                         )
                                         if (call.aiHandled) {
                                             Text(
-                                                text = "Answered via JARVIS AI",
+                                                text = "Answered via JARVIS",
                                                 fontFamily = PlusJakartaSansFamily,
                                                 fontSize = 11.sp,
-                                                color = JarvisTerracottaDark
+                                                color = palette.terracottaDark
                                             )
                                         }
                                     }
@@ -1417,8 +1513,8 @@ fun ContactDetailProfileSheet(
                                     ClayBadgePill(
                                         text = "Play",
                                         icon = Icons.Rounded.PlayArrow,
-                                        backgroundColor = JarvisAmberSoft,
-                                        textColor = JarvisAmberDark,
+                                        backgroundColor = palette.amberSoft,
+                                        textColor = palette.amberDark,
                                         modifier = Modifier.clickable {
                                             onDismiss()
                                             onPlayRecordingId(call.recordingId)
@@ -1429,7 +1525,7 @@ fun ContactDetailProfileSheet(
                                         text = if (call.durationSec > 0) formatDurationSeconds(call.durationSec) else call.callType,
                                         fontFamily = JetBrainsMonoFamily,
                                         fontSize = 11.5.sp,
-                                        color = WarmUmberSecondary
+                                        color = palette.textSecondary
                                     )
                                 }
                             }
@@ -1438,7 +1534,6 @@ fun ContactDetailProfileSheet(
                 }
             }
 
-            // Bottom Block & Delete Row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1446,8 +1541,8 @@ fun ContactDetailProfileSheet(
                 TactileClayPillButton(
                     text = if (isBlocked) "Unblock Caller" else "Block Caller",
                     icon = Icons.Rounded.Block,
-                    containerColor = JarvisTerracottaSoft,
-                    contentColor = JarvisTerracottaDark,
+                    containerColor = palette.terracottaSoft,
+                    contentColor = palette.terracottaDark,
                     onClick = { onToggleBlock(contact.phoneNumber, !isBlocked) },
                     modifier = Modifier.weight(1f)
                 )
@@ -1455,8 +1550,8 @@ fun ContactDetailProfileSheet(
                     TactileClayPillButton(
                         text = "Delete",
                         icon = Icons.Rounded.DeleteOutline,
-                        containerColor = WarmCottonRecessed,
-                        contentColor = WarmSlateCharcoal,
+                        containerColor = palette.recessed,
+                        contentColor = palette.textPrimary,
                         onClick = {
                             onDeleteContact(contact.id)
                             onDismiss()
@@ -1472,9 +1567,11 @@ fun ContactDetailProfileSheet(
 @Composable
 fun ContactEditorDialog(
     initialContact: ContactEntity?,
+    telephonyProfile: DeviceTelephonyProfile,
     onDismiss: () -> Unit,
     onConfirm: (Long?, String, String, Boolean, Int) -> Unit
 ) {
+    val palette = JarvisTheme.colors
     var name by remember(initialContact) { mutableStateOf(initialContact?.name.orEmpty()) }
     var phone by remember(initialContact) { mutableStateOf(initialContact?.phoneNumber.orEmpty()) }
     var isFav by remember(initialContact) { mutableStateOf(initialContact?.isFavorite ?: false) }
@@ -1482,13 +1579,13 @@ fun ContactEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = SculptedClaySurface,
+        containerColor = palette.surface,
         title = {
             Text(
                 text = if (initialContact == null || initialContact.id == 0L) "New Contact" else "Edit Contact",
                 fontFamily = PlusJakartaSansFamily,
                 fontWeight = FontWeight.Bold,
-                color = WarmSlateCharcoal
+                color = palette.textPrimary
             )
         },
         text = {
@@ -1503,14 +1600,15 @@ fun ContactEditorDialog(
                         value = name,
                         onValueChange = { name = it },
                         singleLine = true,
+                        cursorBrush = SolidColor(palette.terracotta),
                         textStyle = TextStyle(
                             fontFamily = PlusJakartaSansFamily,
                             fontSize = 15.sp,
-                            color = WarmSlateCharcoal
+                            color = palette.textPrimary
                         ),
                         decorationBox = { inner ->
                             if (name.isEmpty()) {
-                                Text("Full Name", color = WarmUmberSecondary)
+                                Text("Full Name", color = palette.textSecondary)
                             }
                             inner()
                         }
@@ -1527,14 +1625,15 @@ fun ContactEditorDialog(
                         value = phone,
                         onValueChange = { phone = it },
                         singleLine = true,
+                        cursorBrush = SolidColor(palette.terracotta),
                         textStyle = TextStyle(
                             fontFamily = JetBrainsMonoFamily,
                             fontSize = 15.sp,
-                            color = WarmSlateCharcoal
+                            color = palette.textPrimary
                         ),
                         decorationBox = { inner ->
                             if (phone.isEmpty()) {
-                                Text("Phone Number (+91 ...)", color = WarmUmberSecondary)
+                                Text("Phone Number", color = palette.textSecondary)
                             }
                             inner()
                         }
@@ -1545,25 +1644,27 @@ fun ContactEditorDialog(
                     ClayBadgePill(
                         text = if (isFav) "Pinned Favorite" else "Add to Favorites",
                         icon = if (isFav) Icons.Rounded.Star else Icons.Rounded.StarOutline,
-                        backgroundColor = if (isFav) JarvisAmberSoft else WarmCottonRecessed,
-                        textColor = if (isFav) JarvisAmberDark else WarmSlateCharcoal,
+                        backgroundColor = if (isFav) palette.amberSoft else palette.recessed,
+                        textColor = if (isFav) palette.amberDark else palette.textPrimary,
                         modifier = Modifier.clickable { isFav = !isFav }
                     )
-                    ClayBadgePill(
-                        text = "SIM $simPref",
-                        icon = Icons.Rounded.SimCard,
-                        backgroundColor = WarmCottonRecessed,
-                        textColor = WarmSlateCharcoal,
-                        modifier = Modifier.clickable { simPref = if (simPref == 1) 2 else 1 }
-                    )
+                    if (telephonyProfile.isDualSim) {
+                        ClayBadgePill(
+                            text = telephonyProfile.carrierForSlot(simPref).take(12),
+                            icon = Icons.Rounded.SimCard,
+                            backgroundColor = palette.recessed,
+                            textColor = palette.textPrimary,
+                            modifier = Modifier.clickable { simPref = if (simPref == 1) 2 else 1 }
+                        )
+                    }
                 }
             }
         },
         confirmButton = {
             TactileClayPillButton(
                 text = "Save Contact",
-                containerColor = JarvisEmerald,
-                contentColor = SculptedClayHighlight,
+                containerColor = palette.emerald,
+                contentColor = palette.onAccent,
                 onClick = {
                     if (name.isNotBlank() && phone.isNotBlank()) {
                         val existingId = initialContact?.id?.takeIf { it > 0L }
@@ -1574,7 +1675,7 @@ fun ContactEditorDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("Cancel", color = WarmUmberSecondary)
+                Text("Cancel", color = palette.textSecondary)
             }
         }
     )

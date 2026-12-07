@@ -93,6 +93,7 @@
         <!-- 100% Native In-Call Activity (Sub-150ms Lock Screen Launch) -->
         <activity
             android:name="com.rupam.jarvis.phone.NativeInCallActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:excludeFromRecents="true"
             android:exported="true"
             android:label="JARVIS Active Call"
@@ -151,6 +152,11 @@
                 <action android:name="com.rupam.jarvis.phone.ACTION_BRIDGE_COMMAND" />
             </intent-filter>
         </receiver>
+
+        <!-- Internal Receiver for Android CallStyle Notification Actions -->
+        <receiver
+            android:name="com.rupam.jarvis.phone.CallNotificationActionReceiver"
+            android:exported="false" />
 
         <!-- 4. Recordings ContentProvider for JARVIS AI Assistant streaming & metadata -->
         <provider

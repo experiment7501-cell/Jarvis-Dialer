@@ -14,11 +14,14 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.io.FileOutputStream
+import kotlin.math.PI
+import kotlin.math.sin
 
 class ExampleUnitTest {
 
     @Test
-    fun t9PredictiveMatcher_matchesMaaWith62() {
+    fun t9PredictiveMatcher_matchesNamesAndRejectsBlankQuery() {
         val contacts = listOf(
             ContactEntity(
                 id = 1,
@@ -36,6 +39,7 @@ class ExampleUnitTest {
             )
         )
 
+        assertTrue(T9PredictiveMatcher.filterContactsByT9Query("", contacts).isEmpty())
         assertEquals("622", T9PredictiveMatcher.nameToT9Digits("Maa"))
         val filtered = T9PredictiveMatcher.filterContactsByT9Query("62", contacts)
         assertTrue(filtered.isNotEmpty())
@@ -50,8 +54,8 @@ class ExampleUnitTest {
             CallLogEntity(
                 id = 1,
                 callId = "c1",
-                callerName = "BlueDart Courier Hub",
-                phoneNumber = "+91 80456 11223",
+                callerName = "Delivery Support",
+                phoneNumber = "+1 415 555 0101",
                 timestamp = now - 60_000L,
                 durationSec = 14,
                 callType = "INCOMING",
@@ -61,8 +65,8 @@ class ExampleUnitTest {
             CallLogEntity(
                 id = 2,
                 callId = "c2",
-                callerName = "BlueDart Courier Hub",
-                phoneNumber = "+91 80456 11223",
+                callerName = "Delivery Support",
+                phoneNumber = "+1 415 555 0101",
                 timestamp = now - 120_000L,
                 durationSec = 8,
                 callType = "INCOMING",
@@ -129,12 +133,31 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun callRecorderEngine_writesNonZeroPlayableAudioFile() {
-        val tempFile = File.createTempFile("jarvis_test_rec_", ".wav")
+    fun callRecorderEngine_buildsValidWavHeaderAndExtractsRealPcmWaveformPeaks() {
+        val sampleRate = 16_000
+        val sampleCount = sampleRate // 1 second of 16-bit mono PCM
+        val pcmBytes = ByteArray(sampleCount * 2)
+        for (i in 0 until sampleCount) {
+            val amplitude = (12_000.0 * sin(2.0 * PI * 440.0 * i / sampleRate)).toInt().toShort()
+            pcmBytes[i * 2] = (amplitude.toInt() and 0xFF).toByte()
+            pcmBytes[i * 2 + 1] = ((amplitude.toInt() shr 8) and 0xFF).toByte()
+        }
+
+        val header = CallRecorderEngine.buildWavHeader(pcmBytes.size.toLong(), sampleRate)
+        assertEquals(44, header.size)
+        assertEquals("RIFF", String(header, 0, 4))
+        assertEquals("WAVE", String(header, 8, 4))
+
+        val tempFile = File.createTempFile("jarvis_pcm_test_", ".wav")
         try {
-            CallRecorderEngine.writeAcousticVoiceSimulationWav(tempFile, durationSec = 4, seedFreq = 320.0)
-            assertTrue(tempFile.exists())
-            assertTrue("Expected non-zero WAV audio file > 10KB", tempFile.length() > 10_000L)
+            FileOutputStream(tempFile).use { fos ->
+                fos.write(header)
+                fos.write(pcmBytes)
+            }
+            val peaks = CallRecorderEngine.extractWavPcmPeaks(tempFile, barCount = 44)
+            assertEquals(44, peaks.size)
+            assertTrue("All extracted waveform peaks should be normalized in [0.14, 0.98]", peaks.all { it in 0.14f..0.98f })
+            assertTrue("Non-silent PCM signal should yield noticeable RMS peak amplitude", peaks.max() > 0.3f)
         } finally {
             tempFile.delete()
         }

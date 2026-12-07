@@ -102,8 +102,8 @@ class RecordingsContentProvider : ContentProvider() {
         } ?: throw FileNotFoundException("Recording not found for ID: $id")
 
         val file = File(recording.filePath)
-        if (!file.exists()) {
-            CallRecorderEngine.ensurePlayableAudioFile(file, recording.durationSec.coerceAtLeast(4))
+        if (!file.exists() || file.length() <= 0L) {
+            throw FileNotFoundException("Audio file no longer exists on device: ${recording.filePath}")
         }
         return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
     }

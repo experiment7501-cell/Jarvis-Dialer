@@ -21,28 +21,25 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Message
-import androidx.compose.material.icons.automirrored.rounded.PhoneCallback
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AccessibilityNew
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.Emergency
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.ScreenRotation
-import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.SimCard
 import androidx.compose.material.icons.rounded.SortByAlpha
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Voicemail
-import androidx.compose.material.icons.rounded.WifiCalling3
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -60,6 +57,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -68,38 +66,26 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.ui.theme.JarvisAmberDark
-import com.example.ui.theme.JarvisAmberSoft
-import com.example.ui.theme.JarvisEmerald
-import com.example.ui.theme.JarvisEmeraldDark
-import com.example.ui.theme.JarvisEmeraldSoft
-import com.example.ui.theme.JarvisTerracotta
-import com.example.ui.theme.JarvisTerracottaDark
-import com.example.ui.theme.JarvisTerracottaSoft
+import com.example.ui.theme.JarvisTheme
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.PlusJakartaSansFamily
-import com.example.ui.theme.SculptedClayBorder
-import com.example.ui.theme.SculptedClayHighlight
-import com.example.ui.theme.SculptedClaySurface
-import com.example.ui.theme.WarmCottonRecessed
-import com.example.ui.theme.WarmSlateCharcoal
-import com.example.ui.theme.WarmTaupeMuted
-import com.example.ui.theme.WarmUmberSecondary
 import com.rupam.jarvis.phone.CallRecorderEngine
+import com.rupam.jarvis.phone.DeviceTelephonyProfile
 import com.rupam.jarvis.phone.JarvisBridgeService
 import com.rupam.jarvis.phone.RecordingFormat
 import com.rupam.jarvis.phone.RecordingMode
-import com.rupam.jarvis.phone.TelecomCallCoordinator
 import com.rupam.jarvis.phone.data.BlockedNumberEntity
 import com.rupam.jarvis.phone.data.CallerIdAnnouncementMode
 import com.rupam.jarvis.phone.data.ContactNameFormat
 import com.rupam.jarvis.phone.data.ContactSortOrder
 import com.rupam.jarvis.phone.data.JarvisPhoneSettings
+import com.rupam.jarvis.phone.data.JarvisThemeMode
 import com.rupam.jarvis.phone.data.TtyAccessibilityMode
 
 @Composable
 fun SettingsAndBridgeScreen(
     settings: JarvisPhoneSettings,
+    telephonyProfile: DeviceTelephonyProfile,
     isDefaultDialer: Boolean,
     isCallScreeningRoleHeld: Boolean,
     isBatteryUnrestricted: Boolean,
@@ -113,18 +99,17 @@ fun SettingsAndBridgeScreen(
     onUnblockNumber: (String) -> Unit,
     onBack: () -> Unit
 ) {
+    val palette = JarvisTheme.colors
     val context = LocalContext.current
     val isBridgeConnected by JarvisBridgeService.isBridgeConnected.collectAsStateWithLifecycle()
-    val isExternalJarvisConnected by JarvisBridgeService.isExternalJarvisConnected.collectAsStateWithLifecycle()
-    val isLoopbackActive by JarvisBridgeService.isLoopbackTestActive.collectAsStateWithLifecycle()
     val connectedClientPkg by JarvisBridgeService.connectedClientPackage.collectAsStateWithLifecycle()
-    val loopbackReady by JarvisBridgeService.loopbackResponderReady.collectAsStateWithLifecycle()
     val auditLogs by JarvisBridgeService.auditLogs.collectAsStateWithLifecycle()
 
     var tokenDraft by remember(settings.pairingToken) { mutableStateOf(settings.pairingToken) }
     var packageDraft by remember(settings.trustedPackageId) { mutableStateOf(settings.trustedPackageId) }
+    var voicemailDraft by remember(settings.customVoicemailNumber) { mutableStateOf(settings.customVoicemailNumber) }
     var newBlockNumber by remember { mutableStateOf("") }
-    var showDiagnosticsLab by remember { mutableStateOf(false) }
+    var showBridgeLog by remember { mutableStateOf(false) }
 
     var editingQuickResponseIndex by remember { mutableIntStateOf(-1) }
     var quickResponseDraft by remember { mutableStateOf("") }
@@ -138,7 +123,7 @@ fun SettingsAndBridgeScreen(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Flagship Header
+        // Header
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -157,33 +142,33 @@ fun SettingsAndBridgeScreen(
                     fontFamily = PlusJakartaSansFamily,
                     fontWeight = FontWeight.Bold,
                     fontSize = 22.sp,
-                    color = WarmSlateCharcoal
+                    color = palette.textPrimary
                 )
                 Text(
-                    text = "Google Phone Full Hierarchy • JARVIS AI Bridge",
+                    text = "Phone preferences & JARVIS Voice Bridge",
                     fontFamily = PlusJakartaSansFamily,
                     fontSize = 12.sp,
-                    color = WarmUmberSecondary
+                    color = palette.textSecondary
                 )
             }
         }
 
-        // Category 1: Default Phone Role, Call Screening & Motorola Background Reliability
+        // Category 1: Default Phone & System Roles
         SculptedClayCard(
             modifier = Modifier.fillMaxWidth(),
-            cornerRadius = 24.dp,
+            cornerRadius = 22.dp,
             contentPadding = PaddingValues(16.dp)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 SettingsSectionHeader(
                     icon = Icons.Rounded.Security,
                     title = "Default Phone & System Roles",
-                    tint = JarvisTerracotta
+                    tint = palette.terracotta
                 )
 
                 RoleStatusRow(
-                    title = "Default Phone App (ROLE_DIALER)",
-                    subtitle = if (isDefaultDialer) "Active default dialer" else "Required to handle live cellular calls",
+                    title = "Default Phone App",
+                    subtitle = if (isDefaultDialer) "Active default dialer" else "Required to place and receive live calls",
                     isGranted = isDefaultDialer,
                     actionLabel = if (isDefaultDialer) "Active" else "Set Default",
                     onClick = onRequestDefaultDialerRole
@@ -191,7 +176,7 @@ fun SettingsAndBridgeScreen(
 
                 RoleStatusRow(
                     title = "Caller ID & Spam Role",
-                    subtitle = if (isCallScreeningRoleHeld) "Active pre-ring screening" else "Enable local blocklist & screening",
+                    subtitle = if (isCallScreeningRoleHeld) "Active pre-ring call screening" else "Enable local blocklist & screening",
                     isGranted = isCallScreeningRoleHeld,
                     actionLabel = if (isCallScreeningRoleHeld) "Active" else "Enable",
                     onClick = onRequestCallScreeningRole
@@ -199,7 +184,11 @@ fun SettingsAndBridgeScreen(
 
                 RoleStatusRow(
                     title = "Unrestricted Battery",
-                    subtitle = if (isBatteryUnrestricted) "Unrestricted background telecom" else "Recommended on Motorola devices",
+                    subtitle = if (isBatteryUnrestricted) {
+                        "Unrestricted background telecom"
+                    } else {
+                        "Recommended on ${telephonyProfile.manufacturerLabel} devices"
+                    },
                     isGranted = isBatteryUnrestricted,
                     actionLabel = if (isBatteryUnrestricted) "Allowed" else "Allow",
                     onClick = onRequestUnrestrictedBattery
@@ -208,17 +197,18 @@ fun SettingsAndBridgeScreen(
                 TactileClayPillButton(
                     text = "Sync Contacts, Call Log & Mic Permissions",
                     icon = Icons.Rounded.CheckCircle,
-                    containerColor = WarmCottonRecessed,
+                    containerColor = palette.recessed,
+                    contentColor = palette.textPrimary,
                     onClick = onRequestAllPermissions,
                     modifier = Modifier.fillMaxWidth()
                 )
             }
         }
 
-        // Category 2: JARVIS AI Bridge (Cross-Repo Rupam-Khan Integration)
+        // Category 2: JARVIS Voice Bridge (Production AIDL + Broadcast IPC)
         SculptedClayCard(
             modifier = Modifier.fillMaxWidth(),
-            cornerRadius = 24.dp,
+            cornerRadius = 22.dp,
             contentPadding = PaddingValues(16.dp)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -229,34 +219,30 @@ fun SettingsAndBridgeScreen(
                 ) {
                     SettingsSectionHeader(
                         icon = Icons.Rounded.Hub,
-                        title = "JARVIS AI Bridge",
-                        tint = JarvisTerracotta
+                        title = "JARVIS Voice Bridge",
+                        tint = palette.terracotta
                     )
 
-                    val statusLabel = when {
-                        isExternalJarvisConnected -> "External App Live"
-                        isLoopbackActive -> "Loopback Test"
-                        else -> "Standby"
-                    }
                     ClayBadgePill(
-                        text = statusLabel,
-                        icon = Icons.Rounded.AutoAwesome,
-                        backgroundColor = when {
-                            isExternalJarvisConnected -> JarvisEmeraldSoft
-                            isLoopbackActive -> JarvisAmberSoft
-                            else -> WarmCottonRecessed
-                        },
-                        textColor = when {
-                            isExternalJarvisConnected -> JarvisEmeraldDark
-                            isLoopbackActive -> JarvisAmberDark
-                            else -> WarmUmberSecondary
-                        }
+                        text = if (isBridgeConnected) "Connected" else "Listening",
+                        icon = Icons.Rounded.Hub,
+                        backgroundColor = if (isBridgeConnected) palette.emeraldSoft else palette.recessed,
+                        textColor = if (isBridgeConnected) palette.emeraldDark else palette.textSecondary
+                    )
+                }
+
+                if (isBridgeConnected && !connectedClientPkg.isNullOrBlank()) {
+                    Text(
+                        text = "Bound client: $connectedClientPkg",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 11.5.sp,
+                        color = palette.emeraldDark
                     )
                 }
 
                 SettingsSwitchRow(
-                    title = "Auto-Trust Any Package with Valid Token",
-                    subtitle = "Allows your Rupam-Khan JARVIS repo to bind regardless of package ID when token matches",
+                    title = "Auto-Trust Verified Token Clients",
+                    subtitle = "Accept external JARVIS assistant connections when pairing token matches",
                     checked = settings.autoTrustTokenClients,
                     onCheckedChange = { enabled ->
                         onUpdateSettings { it.copy(autoTrustTokenClients = enabled) }
@@ -269,7 +255,7 @@ fun SettingsAndBridgeScreen(
                         fontFamily = PlusJakartaSansFamily,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 12.sp,
-                        color = WarmSlateCharcoal
+                        color = palette.textPrimary
                     )
                     Box(
                         modifier = Modifier
@@ -284,11 +270,12 @@ fun SettingsAndBridgeScreen(
                                 onUpdateSettings { s -> s.copy(pairingToken = it) }
                             },
                             singleLine = true,
+                            cursorBrush = SolidColor(palette.terracotta),
                             textStyle = TextStyle(
                                 fontFamily = JetBrainsMonoFamily,
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 13.sp,
-                                color = WarmSlateCharcoal
+                                color = palette.textPrimary
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -299,11 +286,11 @@ fun SettingsAndBridgeScreen(
 
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        text = "Primary Trusted JARVIS Package ID",
+                        text = "Trusted Package ID (Optional)",
                         fontFamily = PlusJakartaSansFamily,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 12.sp,
-                        color = WarmSlateCharcoal
+                        color = palette.textPrimary
                     )
                     Box(
                         modifier = Modifier
@@ -318,11 +305,23 @@ fun SettingsAndBridgeScreen(
                                 onUpdateSettings { s -> s.copy(trustedPackageId = it) }
                             },
                             singleLine = true,
+                            cursorBrush = SolidColor(palette.terracotta),
                             textStyle = TextStyle(
                                 fontFamily = JetBrainsMonoFamily,
                                 fontSize = 13.sp,
-                                color = WarmSlateCharcoal
+                                color = palette.textPrimary
                             ),
+                            decorationBox = { inner ->
+                                if (packageDraft.isEmpty()) {
+                                    Text(
+                                        text = "Auto-detected on first connect",
+                                        fontFamily = PlusJakartaSansFamily,
+                                        fontSize = 13.sp,
+                                        color = palette.textMuted
+                                    )
+                                }
+                                inner()
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("bridge_trusted_package_input")
@@ -331,8 +330,8 @@ fun SettingsAndBridgeScreen(
                 }
 
                 SettingsSwitchRow(
-                    title = "Auto-Answer Failsafe Handshake",
-                    subtitle = "Waits ${settings.autoAnswerDelaySec}s on incoming ring, verifies AI readiness within 800ms",
+                    title = "Auto-Answer Handshake",
+                    subtitle = "Waits ${settings.autoAnswerDelaySec}s on incoming ring, verifies assistant readiness within 800ms",
                     checked = settings.autoAnswerEnabled,
                     onCheckedChange = { enabled ->
                         onUpdateSettings { it.copy(autoAnswerEnabled = enabled) }
@@ -344,8 +343,8 @@ fun SettingsAndBridgeScreen(
                         val selected = settings.autoAnswerDelaySec == sec
                         ClayBadgePill(
                             text = "${sec}s Ring Delay",
-                            backgroundColor = if (selected) JarvisTerracotta else WarmCottonRecessed,
-                            textColor = if (selected) SculptedClayHighlight else WarmSlateCharcoal,
+                            backgroundColor = if (selected) palette.terracotta else palette.recessed,
+                            textColor = if (selected) palette.onAccent else palette.textPrimary,
                             modifier = Modifier.clickable {
                                 onUpdateSettings { it.copy(autoAnswerDelaySec = sec) }
                             }
@@ -354,71 +353,74 @@ fun SettingsAndBridgeScreen(
                 }
 
                 TactileClayPillButton(
-                    text = "Broadcast Discovery Beacon to JARVIS App",
+                    text = "Broadcast Discovery Beacon",
                     icon = Icons.Rounded.Hub,
-                    containerColor = JarvisTerracottaSoft,
-                    contentColor = JarvisTerracottaDark,
+                    containerColor = palette.terracottaSoft,
+                    contentColor = palette.terracottaDark,
                     onClick = {
                         JarvisBridgeService.broadcastDiscoveryPing(context)
                     },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth(),
+                    testTag = "broadcast_discovery_beacon_button"
                 )
             }
         }
 
-        // Category 3: ASSISTIVE — Caller ID & Spam, Spoken Caller ID Announcement, Flip to Silence
+        // Category 3: Assistive — Caller ID & Spam, Spoken Caller ID, Flip to Silence
         SculptedClayCard(
             modifier = Modifier.fillMaxWidth(),
-            cornerRadius = 24.dp,
+            cornerRadius = 22.dp,
             contentPadding = PaddingValues(16.dp)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 SettingsSectionHeader(
                     icon = Icons.Rounded.RecordVoiceOver,
-                    title = "Assistive • Caller ID, Spam & Gestures",
-                    tint = JarvisEmerald
+                    title = "Caller ID, Spam & Gestures",
+                    tint = palette.emerald
                 )
 
                 SettingsSwitchRow(
                     title = "See caller and spam ID",
-                    subtitle = "Identify business & verified numbers before answering",
+                    subtitle = "Identify verified and saved callers before answering",
                     checked = settings.callerIdAndSpamEnabled,
                     onCheckedChange = { v -> onUpdateSettings { it.copy(callerIdAndSpamEnabled = v) } }
                 )
 
                 SettingsSwitchRow(
                     title = "Filter spam calls",
-                    subtitle = "Prevent suspected spam calls from disturbing you",
+                    subtitle = "Block calls matching your spam & block rules",
                     checked = settings.filterSpamCallsEnabled,
                     onCheckedChange = { v -> onUpdateSettings { it.copy(filterSpamCallsEnabled = v) } }
                 )
 
                 SettingsSwitchRow(
                     title = "Verified Calls",
-                    subtitle = "See caller verification badge and call reason",
+                    subtitle = "Display caller verification indicator when provided",
                     checked = settings.verifiedCallsEnabled,
                     onCheckedChange = { v -> onUpdateSettings { it.copy(verifiedCallsEnabled = v) } }
                 )
 
-                HorizontalDivider(color = SculptedClayBorder.copy(alpha = 0.6f))
+                HorizontalDivider(color = palette.border.copy(alpha = 0.7f))
 
                 Text(
                     text = "Caller ID announcement (Text-to-Speech)",
                     fontFamily = PlusJakartaSansFamily,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 13.5.sp,
-                    color = WarmSlateCharcoal
+                    color = palette.textPrimary
                 )
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     CallerIdAnnouncementMode.entries.forEach { mode ->
                         val selected = settings.callerIdAnnouncementMode == mode
                         ClayBadgePill(
                             text = mode.label,
-                            backgroundColor = if (selected) JarvisEmerald else WarmCottonRecessed,
-                            textColor = if (selected) SculptedClayHighlight else WarmSlateCharcoal,
+                            backgroundColor = if (selected) palette.emerald else palette.recessed,
+                            textColor = if (selected) palette.onAccent else palette.textPrimary,
                             modifier = Modifier.clickable {
                                 onUpdateSettings { it.copy(callerIdAnnouncementMode = mode) }
                             }
@@ -426,7 +428,7 @@ fun SettingsAndBridgeScreen(
                     }
                 }
 
-                HorizontalDivider(color = SculptedClayBorder.copy(alpha = 0.6f))
+                HorizontalDivider(color = palette.border.copy(alpha = 0.7f))
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -435,54 +437,95 @@ fun SettingsAndBridgeScreen(
                     Icon(
                         imageVector = Icons.Rounded.ScreenRotation,
                         contentDescription = "Flip to Silence",
-                        tint = JarvisTerracotta,
+                        tint = palette.terracotta,
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        text = "Flip to Silence Gesture",
+                        text = "Flip to Silence",
                         fontFamily = PlusJakartaSansFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.5.sp,
-                        color = WarmSlateCharcoal
+                        color = palette.textPrimary
                     )
                 }
 
                 SettingsSwitchRow(
                     title = "Silence incoming call by placing phone face-down",
-                    subtitle = "Uses live device accelerometer (Z-axis < -8.0 m/s²) during ringing",
+                    subtitle = "Uses device accelerometer while ringing",
                     checked = settings.flipToSilenceEnabled,
                     onCheckedChange = { v -> onUpdateSettings { it.copy(flipToSilenceEnabled = v) } }
                 )
             }
         }
 
-        // Category 4: GENERAL — Display Options (Sort Order & Name Format)
+        // Category 4: Display Options (Theme + Sort Order + Name Format)
         SculptedClayCard(
             modifier = Modifier.fillMaxWidth(),
-            cornerRadius = 24.dp,
+            cornerRadius = 22.dp,
             contentPadding = PaddingValues(16.dp)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 SettingsSectionHeader(
                     icon = Icons.Rounded.SortByAlpha,
                     title = "Display Options",
-                    tint = JarvisTerracotta
+                    tint = palette.terracotta
                 )
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Palette,
+                        contentDescription = "Theme",
+                        tint = palette.textSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "Theme",
+                        fontFamily = PlusJakartaSansFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        color = palette.textPrimary
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    JarvisThemeMode.entries.forEach { mode ->
+                        val selected = settings.themeMode == mode
+                        ClayBadgePill(
+                            text = mode.label,
+                            backgroundColor = if (selected) palette.terracotta else palette.recessed,
+                            textColor = if (selected) palette.onAccent else palette.textPrimary,
+                            modifier = Modifier
+                                .testTag("theme_mode_${mode.name.lowercase()}")
+                                .clickable {
+                                    onUpdateSettings { it.copy(themeMode = mode) }
+                                }
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = palette.border.copy(alpha = 0.7f))
 
                 Text(
                     text = "Sort contacts by",
                     fontFamily = PlusJakartaSansFamily,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 13.sp,
-                    color = WarmSlateCharcoal
+                    color = palette.textPrimary
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ContactSortOrder.entries.forEach { order ->
                         val selected = settings.sortOrder == order
                         ClayBadgePill(
                             text = order.label,
-                            backgroundColor = if (selected) JarvisTerracotta else WarmCottonRecessed,
-                            textColor = if (selected) SculptedClayHighlight else WarmSlateCharcoal,
+                            backgroundColor = if (selected) palette.terracotta else palette.recessed,
+                            textColor = if (selected) palette.onAccent else palette.textPrimary,
                             modifier = Modifier.clickable {
                                 onUpdateSettings { it.copy(sortOrder = order) }
                             }
@@ -495,15 +538,15 @@ fun SettingsAndBridgeScreen(
                     fontFamily = PlusJakartaSansFamily,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 13.sp,
-                    color = WarmSlateCharcoal
+                    color = palette.textPrimary
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ContactNameFormat.entries.forEach { fmt ->
                         val selected = settings.nameFormat == fmt
                         ClayBadgePill(
                             text = fmt.label,
-                            backgroundColor = if (selected) JarvisTerracotta else WarmCottonRecessed,
-                            textColor = if (selected) SculptedClayHighlight else WarmSlateCharcoal,
+                            backgroundColor = if (selected) palette.terracotta else palette.recessed,
+                            textColor = if (selected) palette.onAccent else palette.textPrimary,
                             modifier = Modifier.clickable {
                                 onUpdateSettings { it.copy(nameFormat = fmt) }
                             }
@@ -513,59 +556,59 @@ fun SettingsAndBridgeScreen(
             }
         }
 
-        // Category 5: GENERAL — Sounds & Vibration
+        // Category 5: Sounds & Vibration
         SculptedClayCard(
             modifier = Modifier.fillMaxWidth(),
-            cornerRadius = 24.dp,
+            cornerRadius = 22.dp,
             contentPadding = PaddingValues(16.dp)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 SettingsSectionHeader(
                     icon = Icons.AutoMirrored.Rounded.VolumeUp,
                     title = "Sounds & Vibration",
-                    tint = JarvisAmberDark
+                    tint = palette.amberDark
                 )
 
                 SettingsSwitchRow(
                     title = "Dialpad tones",
-                    subtitle = "Play acoustic DTMF tones when tapping T9 keypad",
+                    subtitle = "Play DTMF keypad tones while dialing",
                     checked = settings.playKeypadTones,
                     onCheckedChange = { v -> onUpdateSettings { it.copy(playKeypadTones = v) } }
                 )
 
                 SettingsSwitchRow(
                     title = "Also vibrate for calls",
-                    subtitle = "Vibrate on incoming cellular and AI calls",
+                    subtitle = "Vibrate on incoming calls",
                     checked = settings.vibrateForCalls,
                     onCheckedChange = { v -> onUpdateSettings { it.copy(vibrateForCalls = v) } }
                 )
 
                 SettingsSwitchRow(
                     title = "Vibrate on call answer & end",
-                    subtitle = "Subtle tactile pulse when remote party connects or disconnects",
+                    subtitle = "Subtle haptic pulse when call connects or disconnects",
                     checked = settings.vibrateOnAnswerAndEnd,
                     onCheckedChange = { v -> onUpdateSettings { it.copy(vibrateOnAnswerAndEnd = v) } }
                 )
             }
         }
 
-        // Category 6: GENERAL — Quick Responses (4 Editable SMS Templates)
+        // Category 6: Quick Responses (4 Editable SMS Templates)
         SculptedClayCard(
             modifier = Modifier.fillMaxWidth(),
-            cornerRadius = 24.dp,
+            cornerRadius = 22.dp,
             contentPadding = PaddingValues(16.dp)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 SettingsSectionHeader(
                     icon = Icons.AutoMirrored.Rounded.Message,
                     title = "Quick Responses",
-                    tint = JarvisEmerald
+                    tint = palette.emerald
                 )
                 Text(
                     text = "Tap any response to edit the SMS template shown when declining an incoming call.",
                     fontFamily = PlusJakartaSansFamily,
                     fontSize = 12.sp,
-                    color = WarmUmberSecondary
+                    color = palette.textSecondary
                 )
 
                 settings.quickResponses.forEachIndexed { idx, msg ->
@@ -586,13 +629,13 @@ fun SettingsAndBridgeScreen(
                             fontFamily = PlusJakartaSansFamily,
                             fontWeight = FontWeight.Medium,
                             fontSize = 13.sp,
-                            color = WarmSlateCharcoal,
+                            color = palette.textPrimary,
                             modifier = Modifier.weight(1f)
                         )
                         Icon(
                             imageVector = Icons.Rounded.Edit,
                             contentDescription = "Edit Quick Response",
-                            tint = JarvisTerracotta,
+                            tint = palette.terracotta,
                             modifier = Modifier.size(16.dp)
                         )
                     }
@@ -600,44 +643,109 @@ fun SettingsAndBridgeScreen(
             }
         }
 
-        // Category 7: Calling Accounts, Dual-SIM & Wi-Fi Calling
+        // Category 7: Calling Accounts & SIM Cards (Live Hardware Profile)
         SculptedClayCard(
             modifier = Modifier.fillMaxWidth(),
-            cornerRadius = 24.dp,
+            cornerRadius = 22.dp,
             contentPadding = PaddingValues(16.dp)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 SettingsSectionHeader(
                     icon = Icons.Rounded.SimCard,
-                    title = "Calling Accounts & Dual-SIM",
-                    tint = JarvisEmerald
+                    title = "Calling Accounts",
+                    tint = palette.emerald
                 )
 
-                Text(
-                    text = "Default SIM for outgoing calls",
-                    fontFamily = PlusJakartaSansFamily,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 13.sp,
-                    color = WarmSlateCharcoal
-                )
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(0 to "Ask Every Time", 1 to "SIM 1", 2 to "SIM 2").forEach { (slot, label) ->
-                        val selected = settings.defaultSimPreference == slot
-                        ClayBadgePill(
-                            text = label,
-                            backgroundColor = if (selected) JarvisTerracotta else WarmCottonRecessed,
-                            textColor = if (selected) SculptedClayHighlight else WarmSlateCharcoal,
-                            modifier = Modifier.clickable {
-                                onUpdateSettings { it.copy(defaultSimPreference = slot) }
+                if (telephonyProfile.simSlots.isEmpty()) {
+                    Text(
+                        text = if (!telephonyProfile.hasPhoneStatePermission) {
+                            "Grant Phone permission above to detect active SIM cards."
+                        } else {
+                            "No active SIM card detected on this device."
+                        },
+                        fontFamily = PlusJakartaSansFamily,
+                        fontSize = 12.5.sp,
+                        color = palette.textSecondary
+                    )
+                } else {
+                    telephonyProfile.simSlots.forEach { slot ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .recessedClayWell(14.dp)
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text(
+                                    text = slot.shortLabel,
+                                    fontFamily = PlusJakartaSansFamily,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.5.sp,
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = "Slot ${slot.slotNumber} • Active carrier",
+                                    fontFamily = PlusJakartaSansFamily,
+                                    fontSize = 11.5.sp,
+                                    color = palette.textSecondary
+                                )
                             }
-                        )
+                            ClayBadgePill(
+                                text = "SIM ${slot.slotNumber}",
+                                backgroundColor = palette.emeraldSoft,
+                                textColor = palette.emeraldDark
+                            )
+                        }
                     }
                 }
 
+                if (telephonyProfile.isDualSim) {
+                    Text(
+                        text = "Default SIM for outgoing calls",
+                        fontFamily = PlusJakartaSansFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        color = palette.textPrimary
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val options = listOf(
+                            0 to "Ask Every Time",
+                            1 to telephonyProfile.carrierForSlot(1).ifBlank { "SIM 1" },
+                            2 to telephonyProfile.carrierForSlot(2).ifBlank { "SIM 2" }
+                        )
+                        options.forEach { (slot, label) ->
+                            val selected = settings.defaultSimPreference == slot
+                            ClayBadgePill(
+                                text = label,
+                                backgroundColor = if (selected) palette.terracotta else palette.recessed,
+                                textColor = if (selected) palette.onAccent else palette.textPrimary,
+                                modifier = Modifier.clickable {
+                                    onUpdateSettings { it.copy(defaultSimPreference = slot) }
+                                }
+                            )
+                        }
+                    }
+                }
+
+                val carrierSummary = telephonyProfile.simSlots
+                    .map { it.carrierName }
+                    .filter { it.isNotBlank() }
+                    .joinToString(" & ")
                 SettingsSwitchRow(
                     title = "Wi-Fi Calling (VoWiFi)",
-                    subtitle = "${settings.sim1CarrierLabel} & ${settings.sim2CarrierLabel} seamless carrier handover",
+                    subtitle = if (carrierSummary.isNotBlank()) {
+                        "Carrier handover for $carrierSummary"
+                    } else {
+                        "Use Wi-Fi for voice calls when supported by your carrier"
+                    },
                     checked = settings.wifiCallingEnabled,
                     onCheckedChange = { v -> onUpdateSettings { it.copy(wifiCallingEnabled = v) } }
                 )
@@ -647,14 +755,14 @@ fun SettingsAndBridgeScreen(
         // Category 8: Call Recording Engine
         SculptedClayCard(
             modifier = Modifier.fillMaxWidth(),
-            cornerRadius = 24.dp,
+            cornerRadius = 22.dp,
             contentPadding = PaddingValues(16.dp)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 SettingsSectionHeader(
                     icon = Icons.Rounded.Mic,
                     title = "Call Recording",
-                    tint = JarvisAmberDark
+                    tint = palette.amberDark
                 )
 
                 Row(
@@ -664,14 +772,14 @@ fun SettingsAndBridgeScreen(
                     RecordingMode.entries.forEach { mode ->
                         val selected = settings.recordingMode == mode
                         val shortLabel = when (mode) {
-                            RecordingMode.AUTO_AI_CALLS -> "AI Calls"
+                            RecordingMode.AUTO_AI_CALLS -> "JARVIS Calls"
                             RecordingMode.AUTO_ALL_CALLS -> "All Calls"
                             RecordingMode.MANUAL_ONLY -> "Manual"
                         }
                         ClayBadgePill(
                             text = shortLabel,
-                            backgroundColor = if (selected) JarvisTerracotta else WarmCottonRecessed,
-                            textColor = if (selected) SculptedClayHighlight else WarmSlateCharcoal,
+                            backgroundColor = if (selected) palette.terracotta else palette.recessed,
+                            textColor = if (selected) palette.onAccent else palette.textPrimary,
                             modifier = Modifier.clickable {
                                 onUpdateSettings { it.copy(recordingMode = mode) }
                             }
@@ -689,14 +797,14 @@ fun SettingsAndBridgeScreen(
                         fontFamily = PlusJakartaSansFamily,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 13.sp,
-                        color = WarmSlateCharcoal
+                        color = palette.textPrimary
                     )
                     RecordingFormat.entries.forEach { format ->
                         val selected = settings.recordingFormat == format
                         ClayBadgePill(
                             text = format.name,
-                            backgroundColor = if (selected) JarvisEmerald else WarmCottonRecessed,
-                            textColor = if (selected) SculptedClayHighlight else WarmSlateCharcoal,
+                            backgroundColor = if (selected) palette.emerald else palette.recessed,
+                            textColor = if (selected) palette.onAccent else palette.textPrimary,
                             modifier = Modifier.clickable {
                                 onUpdateSettings { it.copy(recordingFormat = format) }
                             }
@@ -709,7 +817,7 @@ fun SettingsAndBridgeScreen(
                     text = "Saved locally to $storageDir",
                     fontFamily = JetBrainsMonoFamily,
                     fontSize = 10.5.sp,
-                    color = WarmTaupeMuted
+                    color = palette.textMuted
                 )
             }
         }
@@ -717,14 +825,14 @@ fun SettingsAndBridgeScreen(
         // Category 9: Blocked Numbers & Unknown Caller Filter
         SculptedClayCard(
             modifier = Modifier.fillMaxWidth(),
-            cornerRadius = 24.dp,
+            cornerRadius = 22.dp,
             contentPadding = PaddingValues(16.dp)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 SettingsSectionHeader(
                     icon = Icons.Rounded.Block,
                     title = "Blocked Numbers",
-                    tint = JarvisTerracottaDark
+                    tint = palette.terracottaDark
                 )
 
                 SettingsSwitchRow(
@@ -749,10 +857,11 @@ fun SettingsAndBridgeScreen(
                             value = newBlockNumber,
                             onValueChange = { newBlockNumber = it },
                             singleLine = true,
+                            cursorBrush = SolidColor(palette.terracotta),
                             textStyle = TextStyle(
                                 fontFamily = JetBrainsMonoFamily,
                                 fontSize = 13.sp,
-                                color = WarmSlateCharcoal
+                                color = palette.textPrimary
                             ),
                             decorationBox = { inner ->
                                 if (newBlockNumber.isEmpty()) {
@@ -760,7 +869,7 @@ fun SettingsAndBridgeScreen(
                                         text = "Add a phone number to block...",
                                         fontFamily = PlusJakartaSansFamily,
                                         fontSize = 13.sp,
-                                        color = WarmTaupeMuted
+                                        color = palette.textMuted
                                     )
                                 }
                                 inner()
@@ -770,8 +879,8 @@ fun SettingsAndBridgeScreen(
                     TactileClayPillButton(
                         text = "Block",
                         icon = Icons.Rounded.Block,
-                        containerColor = JarvisTerracotta,
-                        contentColor = SculptedClayHighlight,
+                        containerColor = palette.terracotta,
+                        contentColor = palette.onAccent,
                         onClick = {
                             if (newBlockNumber.isNotBlank()) {
                                 onAddBlockedNumber(newBlockNumber.trim(), "Blocked Caller")
@@ -796,20 +905,20 @@ fun SettingsAndBridgeScreen(
                                 fontFamily = JetBrainsMonoFamily,
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 13.sp,
-                                color = WarmSlateCharcoal
+                                color = palette.textPrimary
                             )
                             Text(
                                 text = blocked.label,
                                 fontFamily = PlusJakartaSansFamily,
                                 fontSize = 11.sp,
-                                color = WarmUmberSecondary
+                                color = palette.textSecondary
                             )
                         }
                         IconButton(onClick = { onUnblockNumber(blocked.rawNumber) }) {
                             Icon(
                                 imageVector = Icons.Rounded.DeleteOutline,
                                 contentDescription = "Unblock Number",
-                                tint = JarvisTerracottaDark
+                                tint = palette.terracottaDark
                             )
                         }
                     }
@@ -817,40 +926,80 @@ fun SettingsAndBridgeScreen(
             }
         }
 
-        // Category 10: Voicemail, Accessibility (Hearing Aids & TTY), Assisted Dialing & Nearby Places
+        // Category 10: Voicemail, Accessibility & Advanced
         SculptedClayCard(
             modifier = Modifier.fillMaxWidth(),
-            cornerRadius = 24.dp,
+            cornerRadius = 22.dp,
             contentPadding = PaddingValues(16.dp)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 SettingsSectionHeader(
                     icon = Icons.Rounded.Voicemail,
                     title = "Voicemail, Accessibility & Advanced",
-                    tint = JarvisTerracotta
+                    tint = palette.terracotta
                 )
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Voicemail (SIM 1 / SIM 2)",
-                        fontFamily = PlusJakartaSansFamily,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 13.sp,
-                        color = WarmSlateCharcoal
-                    )
-                    Text(
-                        text = "${settings.voicemailNumberSim1} • ${settings.voicemailNumberSim2}",
-                        fontFamily = JetBrainsMonoFamily,
-                        fontSize = 12.sp,
-                        color = WarmUmberSecondary
-                    )
+                val carrierVoicemails = telephonyProfile.simSlots
+                    .filter { it.voicemailNumber.isNotBlank() }
+                    .joinToString(" • ") { "SIM ${it.slotNumber}: ${it.voicemailNumber}" }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Carrier Voicemail",
+                            fontFamily = PlusJakartaSansFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                            color = palette.textPrimary
+                        )
+                        Text(
+                            text = carrierVoicemails.ifBlank { "Carrier default" },
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 12.sp,
+                            color = palette.textSecondary
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .recessedClayWell(16.dp)
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        BasicTextField(
+                            value = voicemailDraft,
+                            onValueChange = {
+                                voicemailDraft = it
+                                onUpdateSettings { s -> s.copy(customVoicemailNumber = it.trim()) }
+                            },
+                            singleLine = true,
+                            cursorBrush = SolidColor(palette.terracotta),
+                            textStyle = TextStyle(
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 13.sp,
+                                color = palette.textPrimary
+                            ),
+                            decorationBox = { inner ->
+                                if (voicemailDraft.isEmpty()) {
+                                    Text(
+                                        text = "Custom voicemail number override (optional)",
+                                        fontFamily = PlusJakartaSansFamily,
+                                        fontSize = 12.5.sp,
+                                        color = palette.textMuted
+                                    )
+                                }
+                                inner()
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
 
-                HorizontalDivider(color = SculptedClayBorder.copy(alpha = 0.6f))
+                HorizontalDivider(color = palette.border.copy(alpha = 0.7f))
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -859,7 +1008,7 @@ fun SettingsAndBridgeScreen(
                     Icon(
                         imageVector = Icons.Rounded.AccessibilityNew,
                         contentDescription = "Accessibility",
-                        tint = JarvisEmerald,
+                        tint = palette.emerald,
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
@@ -867,7 +1016,7 @@ fun SettingsAndBridgeScreen(
                         fontFamily = PlusJakartaSansFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.5.sp,
-                        color = WarmSlateCharcoal
+                        color = palette.textPrimary
                     )
                 }
 
@@ -888,8 +1037,8 @@ fun SettingsAndBridgeScreen(
                         val selected = settings.ttyMode == tty
                         ClayBadgePill(
                             text = tty.label,
-                            backgroundColor = if (selected) JarvisEmerald else WarmCottonRecessed,
-                            textColor = if (selected) SculptedClayHighlight else WarmSlateCharcoal,
+                            backgroundColor = if (selected) palette.emerald else palette.recessed,
+                            textColor = if (selected) palette.onAccent else palette.textPrimary,
                             modifier = Modifier.clickable {
                                 onUpdateSettings { it.copy(ttyMode = tty) }
                             }
@@ -897,7 +1046,7 @@ fun SettingsAndBridgeScreen(
                     }
                 }
 
-                HorizontalDivider(color = SculptedClayBorder.copy(alpha = 0.6f))
+                HorizontalDivider(color = palette.border.copy(alpha = 0.7f))
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -906,7 +1055,7 @@ fun SettingsAndBridgeScreen(
                     Icon(
                         imageVector = Icons.Rounded.Public,
                         contentDescription = "Assisted Dialing & Nearby Places",
-                        tint = JarvisAmberDark,
+                        tint = palette.amberDark,
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
@@ -914,150 +1063,84 @@ fun SettingsAndBridgeScreen(
                         fontFamily = PlusJakartaSansFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.5.sp,
-                        color = WarmSlateCharcoal
+                        color = palette.textPrimary
                     )
                 }
 
                 SettingsSwitchRow(
-                    title = "Assisted dialing (${settings.assistedDialingHomeCountry})",
-                    subtitle = "Automatically predict and add country prefix while roaming",
+                    title = "Assisted dialing (${telephonyProfile.countryDisplayLabel})",
+                    subtitle = "Automatically add country prefix when dialing while roaming",
                     checked = settings.assistedDialingEnabled,
                     onCheckedChange = { v -> onUpdateSettings { it.copy(assistedDialingEnabled = v) } }
                 )
 
                 SettingsSwitchRow(
                     title = "Nearby places search",
-                    subtitle = "Include local business directory matches in top search bar",
+                    subtitle = "Include local business matches in search",
                     checked = settings.nearbyPlacesEnabled,
                     onCheckedChange = { v -> onUpdateSettings { it.copy(nearbyPlacesEnabled = v) } }
                 )
             }
         }
 
-        // Category 11: Collapsible Bridge Diagnostics & Call Simulator Lab
+        // Category 11: Read-Only Live AIDL & Broadcast Event Log
         SculptedClayCard(
             modifier = Modifier.fillMaxWidth(),
-            cornerRadius = 24.dp,
+            cornerRadius = 22.dp,
             contentPadding = PaddingValues(16.dp)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { showDiagnosticsLab = !showDiagnosticsLab },
+                        .clickable { showBridgeLog = !showBridgeLog },
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     SettingsSectionHeader(
-                        icon = Icons.Rounded.Science,
-                        title = "Bridge Diagnostics & Call Testing",
-                        tint = WarmUmberSecondary
+                        icon = Icons.Rounded.Terminal,
+                        title = "Bridge Event Log",
+                        tint = palette.textSecondary
                     )
                     Icon(
-                        imageVector = if (showDiagnosticsLab) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        contentDescription = "Toggle Diagnostics",
-                        tint = WarmUmberSecondary
+                        imageVector = if (showBridgeLog) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = "Toggle Event Log",
+                        tint = palette.textSecondary
                     )
                 }
 
-                AnimatedVisibility(visible = showDiagnosticsLab) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                AnimatedVisibility(visible = showBridgeLog) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            text = "Service: com.rupam.jarvis.phone.ACTION_JARVIS_BRIDGE\nClient: ${connectedClientPkg ?: "None bound"}",
+                            text = "Action: com.rupam.jarvis.phone.ACTION_JARVIS_BRIDGE\nClient: ${connectedClientPkg ?: "None bound"}",
                             fontFamily = JetBrainsMonoFamily,
                             fontSize = 11.sp,
-                            color = WarmUmberSecondary
+                            color = palette.textSecondary
                         )
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            TactileClayPillButton(
-                                text = if (isLoopbackActive) "Stop Loopback" else "Bind Loopback Test",
-                                icon = Icons.Rounded.Hub,
-                                containerColor = if (isLoopbackActive) WarmCottonRecessed else JarvisEmerald,
-                                contentColor = if (isLoopbackActive) WarmSlateCharcoal else SculptedClayHighlight,
-                                onClick = {
-                                    if (isLoopbackActive) {
-                                        JarvisBridgeService.disconnectLoopbackClient()
-                                    } else {
-                                        JarvisBridgeService.connectLoopbackBridgeTestClient(context)
-                                    }
-                                },
-                                modifier = Modifier.weight(1f),
-                                testTag = "test_bridge_connect_button"
-                            )
-
-                            ClayBadgePill(
-                                text = if (loopbackReady) "AI Ready: ON" else "AI Ready: OFF",
-                                backgroundColor = if (loopbackReady) JarvisEmeraldSoft else JarvisTerracottaSoft,
-                                textColor = if (loopbackReady) JarvisEmeraldDark else JarvisTerracottaDark,
-                                modifier = Modifier
-                                    .align(Alignment.CenterVertically)
-                                    .clickable {
-                                        JarvisBridgeService.setLoopbackAiReadyState(!loopbackReady)
-                                    }
-                            )
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            TactileClayPillButton(
-                                text = "Simulate AI Ring",
-                                icon = Icons.AutoMirrored.Rounded.PhoneCallback,
-                                containerColor = JarvisTerracotta,
-                                contentColor = SculptedClayHighlight,
-                                onClick = {
-                                    if (!isBridgeConnected) {
-                                        JarvisBridgeService.connectLoopbackBridgeTestClient(context)
-                                    }
-                                    TelecomCallCoordinator.onIncomingCallArrived(
-                                        context = context,
-                                        phoneNumber = "+91 80456 11223",
-                                        simSlot = 1,
-                                        forceAiAutoAnswer = true
-                                    )
-                                },
-                                modifier = Modifier.weight(1f),
-                                testTag = "test_ai_incoming_call_button"
-                            )
-
-                            TactileClayPillButton(
-                                text = "Test 112 Bypass",
-                                icon = Icons.Rounded.Emergency,
-                                containerColor = JarvisAmberSoft,
-                                contentColor = JarvisAmberDark,
-                                onClick = {
-                                    TelecomCallCoordinator.placeOutgoingCall(context, "112", 1)
-                                },
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
 
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .recessedClayWell(16.dp)
+                                .recessedClayWell(14.dp)
                                 .padding(12.dp)
                         ) {
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(
-                                    text = "AIDL TELEMETRY LOG",
-                                    fontFamily = JetBrainsMonoFamily,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 10.5.sp,
-                                    color = JarvisTerracottaDark
-                                )
-                                auditLogs.take(6).forEach { log ->
+                                if (auditLogs.isEmpty()) {
                                     Text(
-                                        text = "[${log.timestamp}] ${log.direction}: ${log.summary}",
+                                        text = "No IPC events recorded yet.",
                                         fontFamily = JetBrainsMonoFamily,
-                                        fontSize = 10.sp,
-                                        color = WarmSlateCharcoal
+                                        fontSize = 10.5.sp,
+                                        color = palette.textMuted
                                     )
+                                } else {
+                                    auditLogs.take(8).forEach { log ->
+                                        Text(
+                                            text = "[${log.timestamp}] ${log.direction}: ${log.summary}",
+                                            fontFamily = JetBrainsMonoFamily,
+                                            fontSize = 10.sp,
+                                            color = palette.textPrimary
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1073,13 +1156,13 @@ fun SettingsAndBridgeScreen(
     if (editingQuickResponseIndex in 0..3) {
         AlertDialog(
             onDismissRequest = { editingQuickResponseIndex = -1 },
-            containerColor = SculptedClaySurface,
+            containerColor = palette.surface,
             title = {
                 Text(
                     text = "Edit Quick Response",
                     fontFamily = PlusJakartaSansFamily,
                     fontWeight = FontWeight.Bold,
-                    color = WarmSlateCharcoal
+                    color = palette.textPrimary
                 )
             },
             text = {
@@ -1092,10 +1175,11 @@ fun SettingsAndBridgeScreen(
                     BasicTextField(
                         value = quickResponseDraft,
                         onValueChange = { quickResponseDraft = it },
+                        cursorBrush = SolidColor(palette.terracotta),
                         textStyle = TextStyle(
                             fontFamily = PlusJakartaSansFamily,
                             fontSize = 15.sp,
-                            color = WarmSlateCharcoal
+                            color = palette.textPrimary
                         ),
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -1104,8 +1188,8 @@ fun SettingsAndBridgeScreen(
             confirmButton = {
                 TactileClayPillButton(
                     text = "Save",
-                    containerColor = JarvisEmerald,
-                    contentColor = SculptedClayHighlight,
+                    containerColor = palette.emerald,
+                    contentColor = palette.onAccent,
                     onClick = {
                         val idx = editingQuickResponseIndex
                         if (idx in 0..3 && quickResponseDraft.isNotBlank()) {
@@ -1123,7 +1207,7 @@ fun SettingsAndBridgeScreen(
             },
             dismissButton = {
                 TextButton(onClick = { editingQuickResponseIndex = -1 }) {
-                    Text("Cancel", color = WarmUmberSecondary)
+                    Text("Cancel", color = palette.textSecondary)
                 }
             }
         )
@@ -1137,6 +1221,7 @@ private fun SettingsSwitchRow(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit
 ) {
+    val palette = JarvisTheme.colors
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1148,21 +1233,21 @@ private fun SettingsSwitchRow(
                 fontFamily = PlusJakartaSansFamily,
                 fontWeight = FontWeight.SemiBold,
                 fontSize = 13.5.sp,
-                color = WarmSlateCharcoal
+                color = palette.textPrimary
             )
             Text(
                 text = subtitle,
                 fontFamily = PlusJakartaSansFamily,
                 fontSize = 11.5.sp,
-                color = WarmUmberSecondary
+                color = palette.textSecondary
             )
         }
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
             colors = SwitchDefaults.colors(
-                checkedThumbColor = SculptedClayHighlight,
-                checkedTrackColor = JarvisTerracotta
+                checkedThumbColor = palette.onAccent,
+                checkedTrackColor = palette.terracotta
             )
         )
     }
@@ -1174,6 +1259,7 @@ private fun SettingsSectionHeader(
     title: String,
     tint: Color
 ) {
+    val palette = JarvisTheme.colors
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1188,7 +1274,7 @@ private fun SettingsSectionHeader(
             fontFamily = PlusJakartaSansFamily,
             fontWeight = FontWeight.Bold,
             fontSize = 15.sp,
-            color = WarmSlateCharcoal
+            color = palette.textPrimary
         )
     }
 }
@@ -1201,10 +1287,11 @@ private fun RoleStatusRow(
     actionLabel: String,
     onClick: () -> Unit
 ) {
+    val palette = JarvisTheme.colors
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .recessedClayWell(18.dp)
+            .recessedClayWell(16.dp)
             .padding(horizontal = 12.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
@@ -1215,19 +1302,19 @@ private fun RoleStatusRow(
                 fontFamily = PlusJakartaSansFamily,
                 fontWeight = FontWeight.SemiBold,
                 fontSize = 13.5.sp,
-                color = WarmSlateCharcoal
+                color = palette.textPrimary
             )
             Text(
                 text = subtitle,
                 fontFamily = PlusJakartaSansFamily,
                 fontSize = 11.5.sp,
-                color = WarmUmberSecondary
+                color = palette.textSecondary
             )
         }
         ClayBadgePill(
             text = actionLabel,
-            backgroundColor = if (isGranted) JarvisEmeraldSoft else JarvisTerracotta,
-            textColor = if (isGranted) JarvisEmeraldDark else SculptedClayHighlight,
+            backgroundColor = if (isGranted) palette.emeraldSoft else palette.terracotta,
+            textColor = if (isGranted) palette.emeraldDark else palette.onAccent,
             modifier = Modifier.clickable { onClick() }
         )
     }

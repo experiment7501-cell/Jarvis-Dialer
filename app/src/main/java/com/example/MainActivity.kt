@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.telecom.TelecomManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -33,13 +34,13 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Contacts
@@ -65,6 +66,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,6 +75,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -81,24 +84,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.ui.theme.JarvisAmberDark
-import com.example.ui.theme.JarvisEmerald
-import com.example.ui.theme.JarvisEmeraldDark
-import com.example.ui.theme.JarvisEmeraldSoft
-import com.example.ui.theme.JarvisTerracotta
-import com.example.ui.theme.JarvisTerracottaDark
-import com.example.ui.theme.JarvisTerracottaSoft
+import com.example.ui.theme.JarvisTheme
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.PlusJakartaSansFamily
-import com.example.ui.theme.SculptedClayHighlight
-import com.example.ui.theme.SculptedClaySurface
-import com.example.ui.theme.WarmCottonCanvas
-import com.example.ui.theme.WarmCottonRecessed
-import com.example.ui.theme.WarmSlateCharcoal
-import com.example.ui.theme.WarmTaupeMuted
-import com.example.ui.theme.WarmUmberSecondary
+import com.rupam.jarvis.phone.CallPlacementResult
+import com.rupam.jarvis.phone.DeviceTelephonyController
 import com.rupam.jarvis.phone.JarvisBridgeService
 import com.rupam.jarvis.phone.TelecomCallCoordinator
 import com.rupam.jarvis.phone.data.ContactEntity
@@ -131,13 +126,16 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        // Broadcast discovery beacon so the external Rupam-Khan JARVIS AI Assistant app can auto-bind
+        DeviceTelephonyController.refresh(applicationContext)
         JarvisBridgeService.broadcastDiscoveryPing(applicationContext)
 
         val initialDialNumber = intent?.data?.schemeSpecificPart
 
         setContent {
-            MyApplicationTheme {
+            val repo = remember { PhoneDataRepository.getInstance(applicationContext) }
+            val settings by repo.settings.collectAsStateWithLifecycle()
+
+            MyApplicationTheme(themeMode = settings.themeMode) {
                 JarvisPhoneMainApp(initialDialNumber = initialDialNumber)
             }
         }
@@ -147,7 +145,9 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
+    val palette = JarvisTheme.colors
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val repo = remember { PhoneDataRepository.getInstance(context) }
 
@@ -157,6 +157,7 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
     val recordings by repo.recordingsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val blockedNumbers by repo.blockedNumbersFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val settings by repo.settings.collectAsStateWithLifecycle()
+    val telephonyProfile by DeviceTelephonyController.profile.collectAsStateWithLifecycle()
 
     val activeCall by TelecomCallCoordinator.currentCall.collectAsStateWithLifecycle()
     val bridgeConnected by JarvisBridgeService.isBridgeConnected.collectAsStateWithLifecycle()
@@ -165,6 +166,7 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
     var globalSearchQuery by remember { mutableStateOf("") }
     var showSettingsScreen by remember { mutableStateOf(false) }
     var showSetupRoleSheet by remember { mutableStateOf(false) }
+    var roleSheetNotice by remember { mutableStateOf<String?>(null) }
     var showClearHistoryConfirmDialog by remember { mutableStateOf(false) }
     var showT9Dialpad by remember { mutableStateOf(!initialDialNumber.isNullOrBlank()) }
     var dialpadQuery by remember { mutableStateOf(initialDialNumber.orEmpty()) }
@@ -177,6 +179,28 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
     var isDefaultDialer by remember { mutableStateOf(checkIsDefaultDialer(context)) }
     var isCallScreeningHeld by remember { mutableStateOf(checkIsCallScreeningHeld(context)) }
     var isBatteryUnrestricted by remember { mutableStateOf(checkIsBatteryUnrestricted(context)) }
+    var hasContactsPermission by remember { mutableStateOf(repo.hasContactsPermission()) }
+    var hasCallLogPermission by remember { mutableStateOf(repo.hasCallLogPermission()) }
+
+    fun refreshDeviceSystemState() {
+        isDefaultDialer = checkIsDefaultDialer(context)
+        isCallScreeningHeld = checkIsCallScreeningHeld(context)
+        isBatteryUnrestricted = checkIsBatteryUnrestricted(context)
+        hasContactsPermission = repo.hasContactsPermission()
+        hasCallLogPermission = repo.hasCallLogPermission()
+        DeviceTelephonyController.refresh(context)
+        repo.registerSystemObserversIfPermitted()
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                refreshDeviceSystemState()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val blockedSet = remember(blockedNumbers) {
         blockedNumbers.map { it.normalizedNumber }.toSet()
@@ -185,14 +209,13 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
     val roleLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
-        isDefaultDialer = checkIsDefaultDialer(context)
-        isCallScreeningHeld = checkIsCallScreeningHeld(context)
-        isBatteryUnrestricted = checkIsBatteryUnrestricted(context)
+        refreshDeviceSystemState()
     }
 
     val permissionsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
+        refreshDeviceSystemState()
         scope.launch { repo.syncSystemContactsAndCallLog() }
     }
 
@@ -242,7 +265,7 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
         permissionsLauncher.launch(perms)
     }
 
-    fun requestMotorolaUnrestrictedBattery() {
+    fun requestUnrestrictedBattery() {
         try {
             val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
                 data = Uri.parse("package:${context.packageName}")
@@ -251,275 +274,309 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
         } catch (_: Exception) {}
     }
 
+    fun handleSyncDeviceData() {
+        if (!repo.hasContactsPermission() || !repo.hasCallLogPermission()) {
+            requestRuntimePermissions()
+        } else {
+            scope.launch {
+                repo.syncSystemContactsAndCallLog()
+                Toast.makeText(context, "Device contacts and call log synced", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun handlePlaceCall(phoneNumber: String, simSlot: Int) {
+        when (val result = TelecomCallCoordinator.placeOutgoingCall(context, phoneNumber, simSlot)) {
+            is CallPlacementResult.Placed,
+            is CallPlacementResult.EmergencyRoutedToSystemDialer -> {
+                showT9Dialpad = false
+            }
+            is CallPlacementResult.RequiresDefaultDialer -> {
+                roleSheetNotice = "Set JARVIS Phone as your Default Phone App to place calls."
+                showSetupRoleSheet = true
+            }
+            is CallPlacementResult.RequiresCallPermission -> {
+                Toast.makeText(context, "Phone permission is required to place calls.", Toast.LENGTH_SHORT).show()
+                requestRuntimePermissions()
+            }
+            is CallPlacementResult.Failed -> {
+                Toast.makeText(context, result.reason, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     Scaffold(
         modifier = Modifier.fillMaxSize(),
-        containerColor = WarmCottonCanvas,
+        containerColor = palette.canvas,
         contentWindowInsets = WindowInsets.safeDrawing,
         bottomBar = {
             if (!showSettingsScreen && !showT9Dialpad) {
-                SculptedClayBottomDock(
-                    currentTab = currentTab,
-                    onSelectTab = { tab ->
-                        currentTab = tab
-                    }
-                )
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    FlatMaterialBottomNavDock(
+                        currentTab = currentTab,
+                        onSelectTab = { tab -> currentTab = tab },
+                        modifier = Modifier.widthIn(max = 640.dp)
+                    )
+                }
             }
         }
     ) { innerPadding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
+                .padding(innerPadding),
+            contentAlignment = Alignment.TopCenter
         ) {
-            if (showSettingsScreen) {
-                SettingsAndBridgeScreen(
-                    settings = settings,
-                    isDefaultDialer = isDefaultDialer,
-                    isCallScreeningRoleHeld = isCallScreeningHeld,
-                    isBatteryUnrestricted = isBatteryUnrestricted,
-                    blockedNumbers = blockedNumbers,
-                    onRequestDefaultDialerRole = { requestDefaultDialerRole() },
-                    onRequestCallScreeningRole = { requestCallScreeningRole() },
-                    onRequestAllPermissions = { requestRuntimePermissions() },
-                    onRequestUnrestrictedBattery = { requestMotorolaUnrestrictedBattery() },
-                    onUpdateSettings = { transform -> repo.updateSettings(transform) },
-                    onAddBlockedNumber = { num, label ->
-                        scope.launch { repo.blockNumber(num, label) }
-                    },
-                    onUnblockNumber = { num ->
-                        scope.launch { repo.unblockNumber(num) }
-                    },
-                    onBack = { showSettingsScreen = false }
-                )
-            } else {
-                Column(
-                    modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    // Unified Flagship Google Dialer Sculpted Search Bar with 3-Dot Overflow Menu
-                    UnifiedDialerSearchBar(
-                        query = globalSearchQuery,
-                        onQueryChange = { globalSearchQuery = it },
-                        isBridgeConnected = bridgeConnected,
-                        needsRoleSetup = !isDefaultDialer,
-                        onOpenRoleSetup = { showSetupRoleSheet = true },
-                        onOpenCallHistory = { currentTab = JarvisBottomTab.RECENTS },
-                        onRequestClearCallHistory = { showClearHistoryConfirmDialog = true },
-                        onOpenSettings = { showSettingsScreen = true }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .widthIn(max = 640.dp)
+            ) {
+                if (showSettingsScreen) {
+                    SettingsAndBridgeScreen(
+                        settings = settings,
+                        telephonyProfile = telephonyProfile,
+                        isDefaultDialer = isDefaultDialer,
+                        isCallScreeningRoleHeld = isCallScreeningHeld,
+                        isBatteryUnrestricted = isBatteryUnrestricted,
+                        blockedNumbers = blockedNumbers,
+                        onRequestDefaultDialerRole = { requestDefaultDialerRole() },
+                        onRequestCallScreeningRole = { requestCallScreeningRole() },
+                        onRequestAllPermissions = { requestRuntimePermissions() },
+                        onRequestUnrestrictedBattery = { requestUnrestrictedBattery() },
+                        onUpdateSettings = { transform -> repo.updateSettings(transform) },
+                        onAddBlockedNumber = { num, label ->
+                            scope.launch { repo.blockNumber(num, label) }
+                        },
+                        onUnblockNumber = { num ->
+                            scope.launch { repo.unblockNumber(num) }
+                        },
+                        onBack = { showSettingsScreen = false }
                     )
+                } else {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        UnifiedDialerSearchBar(
+                            query = globalSearchQuery,
+                            onQueryChange = { globalSearchQuery = it },
+                            isBridgeConnected = bridgeConnected,
+                            needsRoleSetup = !isDefaultDialer,
+                            onOpenRoleSetup = {
+                                roleSheetNotice = null
+                                showSetupRoleSheet = true
+                            },
+                            onOpenCallHistory = { currentTab = JarvisBottomTab.RECENTS },
+                            onRequestClearCallHistory = { showClearHistoryConfirmDialog = true },
+                            onOpenSettings = { showSettingsScreen = true }
+                        )
 
-                    // Ongoing Call Return Banner (when NativeInCallActivity is minimized)
-                    val ongoing = activeCall
-                    if (ongoing != null) {
-                        SculptedClayCard(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp)
-                                .testTag("ongoing_call_return_banner"),
-                            cornerRadius = 20.dp,
-                            containerColor = JarvisEmeraldSoft,
-                            borderColor = JarvisEmerald.copy(alpha = 0.45f),
-                            onClick = { TelecomCallCoordinator.launchNativeInCallActivity(context) },
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                        // Ongoing Call Return Banner
+                        val ongoing = activeCall
+                        if (ongoing != null) {
+                            SculptedClayCard(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp)
+                                    .testTag("ongoing_call_return_banner"),
+                                cornerRadius = 20.dp,
+                                containerColor = palette.emeraldSoft,
+                                borderColor = palette.emerald.copy(alpha = 0.45f),
+                                onClick = { TelecomCallCoordinator.launchNativeInCallActivity(context) },
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
                             ) {
                                 Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Call,
-                                        contentDescription = "Active Call",
-                                        tint = JarvisEmeraldDark,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Text(
-                                        text = "${ongoing.callerName} • ${formatDurationSeconds(ongoing.elapsedSec)}",
-                                        fontFamily = PlusJakartaSansFamily,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 13.5.sp,
-                                        color = JarvisEmeraldDark
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Call,
+                                            contentDescription = "Active Call",
+                                            tint = palette.emeraldDark,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Text(
+                                            text = "${ongoing.callerName} • ${formatDurationSeconds(ongoing.elapsedSec)}",
+                                            fontFamily = PlusJakartaSansFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.5.sp,
+                                            color = palette.emeraldDark
+                                        )
+                                    }
+                                    ClayBadgePill(
+                                        text = "Return",
+                                        backgroundColor = palette.emerald,
+                                        textColor = palette.onAccent
                                     )
                                 }
-                                ClayBadgePill(
-                                    text = "Return",
-                                    backgroundColor = JarvisEmerald,
-                                    textColor = SculptedClayHighlight
+                            }
+                        }
+
+                        Box(modifier = Modifier.weight(1f)) {
+                            if (globalSearchQuery.isNotBlank() && currentTab != JarvisBottomTab.RECORDINGS) {
+                                GlobalSearchResultsList(
+                                    query = globalSearchQuery,
+                                    contacts = contacts,
+                                    onPlaceCall = { number, sim -> handlePlaceCall(number, sim) },
+                                    onOpenContactDetail = { contact -> selectedProfileContact = contact }
                                 )
-                            }
-                        }
-                    }
-
-                    // Global Live Search Results OR Active Tab Content
-                    Box(modifier = Modifier.weight(1f)) {
-                        if (globalSearchQuery.isNotBlank() && currentTab != JarvisBottomTab.RECORDINGS) {
-                            GlobalSearchResultsList(
-                                query = globalSearchQuery,
-                                contacts = contacts,
-                                onPlaceCall = { number, sim ->
-                                    TelecomCallCoordinator.placeOutgoingCall(context, number, sim)
-                                },
-                                onOpenContactDetail = { contact ->
-                                    selectedProfileContact = contact
-                                }
-                            )
-                        } else {
-                            when (currentTab) {
-                                JarvisBottomTab.FAVORITES -> {
-                                    FavoritesTabScreen(
-                                        favorites = favorites,
-                                        callLogs = callLogs,
-                                        contacts = contacts,
-                                        settings = settings,
-                                        onPlaceCall = { number, sim ->
-                                            TelecomCallCoordinator.placeOutgoingCall(context, number, sim)
-                                        },
-                                        onOpenContactDetail = { contact ->
-                                            selectedProfileContact = contact
-                                        },
-                                        onToggleFavorite = { contact ->
-                                            scope.launch { repo.toggleFavorite(contact) }
-                                        },
-                                        onAddFavoriteClick = {
-                                            currentTab = JarvisBottomTab.CONTACTS
-                                        }
-                                    )
-                                }
-
-                                JarvisBottomTab.RECENTS -> {
-                                    RecentsTabScreen(
-                                        callLogs = callLogs,
-                                        contacts = contacts,
-                                        blockedNumbers = blockedNumbers,
-                                        settings = settings,
-                                        onPlaceCall = { number, sim ->
-                                            TelecomCallCoordinator.placeOutgoingCall(context, number, sim)
-                                        },
-                                        onPlayRecordingId = { recId ->
-                                            selectedRecordingIdForVault = recId
-                                            currentTab = JarvisBottomTab.RECORDINGS
-                                        },
-                                        onOpenContactDetail = { contact ->
-                                            selectedProfileContact = contact
-                                        },
-                                        onBlockOrUnblock = { number, shouldBlock ->
-                                            scope.launch {
-                                                if (shouldBlock) repo.blockNumber(number) else repo.unblockNumber(number)
+                            } else {
+                                when (currentTab) {
+                                    JarvisBottomTab.FAVORITES -> {
+                                        FavoritesTabScreen(
+                                            favorites = favorites,
+                                            callLogs = callLogs,
+                                            contacts = contacts,
+                                            settings = settings,
+                                            telephonyProfile = telephonyProfile,
+                                            hasContactsPermission = hasContactsPermission,
+                                            onSyncDeviceData = { handleSyncDeviceData() },
+                                            onPlaceCall = { number, sim -> handlePlaceCall(number, sim) },
+                                            onOpenContactDetail = { contact -> selectedProfileContact = contact },
+                                            onToggleFavorite = { contact ->
+                                                scope.launch { repo.toggleFavorite(contact) }
+                                            },
+                                            onAddFavoriteClick = {
+                                                currentTab = JarvisBottomTab.CONTACTS
                                             }
-                                        },
-                                        onEditNumberBeforeCall = { numberToEdit ->
-                                            dialpadQuery = numberToEdit
-                                            showT9Dialpad = true
-                                        },
-                                        onDeleteCallLog = { logId ->
-                                            scope.launch { repo.deleteCallLogEntry(logId) }
-                                        }
-                                    )
-                                }
+                                        )
+                                    }
 
-                                JarvisBottomTab.CONTACTS -> {
-                                    ContactsTabScreen(
-                                        contacts = contacts,
-                                        settings = settings,
-                                        onPlaceCall = { number, sim ->
-                                            TelecomCallCoordinator.placeOutgoingCall(context, number, sim)
-                                        },
-                                        onOpenContactDetail = { contact ->
-                                            selectedProfileContact = contact
-                                        },
-                                        onCreateContact = {
-                                            editingContact = null
-                                            showContactEditor = true
-                                        }
-                                    )
-                                }
+                                    JarvisBottomTab.RECENTS -> {
+                                        RecentsTabScreen(
+                                            callLogs = callLogs,
+                                            contacts = contacts,
+                                            blockedNumbers = blockedNumbers,
+                                            settings = settings,
+                                            telephonyProfile = telephonyProfile,
+                                            hasCallLogPermission = hasCallLogPermission,
+                                            onSyncDeviceData = { handleSyncDeviceData() },
+                                            onPlaceCall = { number, sim -> handlePlaceCall(number, sim) },
+                                            onPlayRecordingId = { recId ->
+                                                selectedRecordingIdForVault = recId
+                                                currentTab = JarvisBottomTab.RECORDINGS
+                                            },
+                                            onOpenContactDetail = { contact -> selectedProfileContact = contact },
+                                            onBlockOrUnblock = { number, shouldBlock ->
+                                                scope.launch {
+                                                    if (shouldBlock) repo.blockNumber(number) else repo.unblockNumber(number)
+                                                }
+                                            },
+                                            onEditNumberBeforeCall = { numberToEdit ->
+                                                dialpadQuery = numberToEdit
+                                                showT9Dialpad = true
+                                            },
+                                            onDeleteCallLog = { logId ->
+                                                scope.launch { repo.deleteCallLogEntry(logId) }
+                                            }
+                                        )
+                                    }
 
-                                JarvisBottomTab.RECORDINGS -> {
-                                    RecordingsVaultScreen(
-                                        recordings = recordings,
-                                        globalSearchQuery = globalSearchQuery,
-                                        initialSelectedRecordingId = selectedRecordingIdForVault,
-                                        onDeleteRecording = { rec ->
-                                            scope.launch { repo.deleteRecording(rec) }
-                                        }
-                                    )
+                                    JarvisBottomTab.CONTACTS -> {
+                                        ContactsTabScreen(
+                                            contacts = contacts,
+                                            settings = settings,
+                                            hasContactsPermission = hasContactsPermission,
+                                            onSyncDeviceData = { handleSyncDeviceData() },
+                                            onPlaceCall = { number, sim -> handlePlaceCall(number, sim) },
+                                            onOpenContactDetail = { contact -> selectedProfileContact = contact },
+                                            onCreateContact = {
+                                                editingContact = null
+                                                showContactEditor = true
+                                            }
+                                        )
+                                    }
+
+                                    JarvisBottomTab.RECORDINGS -> {
+                                        RecordingsVaultScreen(
+                                            recordings = recordings,
+                                            globalSearchQuery = globalSearchQuery,
+                                            initialSelectedRecordingId = selectedRecordingIdForVault,
+                                            onDeleteRecording = { rec ->
+                                                scope.launch { repo.deleteRecording(rec) }
+                                            }
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                // Ergonomic Circular Sculpted 3D Clay Dialpad FAB
-                if (!showT9Dialpad && currentTab != JarvisBottomTab.RECORDINGS) {
-                    CeramicCircleActionButton(
-                        icon = Icons.Rounded.Dialpad,
-                        contentDescription = "Open T9 Smart Dialpad",
-                        size = 62.dp,
-                        containerColor = JarvisTerracotta,
-                        contentColor = SculptedClayHighlight,
-                        borderColor = JarvisTerracottaDark,
-                        onClick = { showT9Dialpad = true },
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(end = 20.dp, bottom = 18.dp),
-                        testTag = "floating_dialpad_fab"
-                    )
-                }
+                    // 3D Warm Cotton Dialpad FAB
+                    if (!showT9Dialpad && currentTab != JarvisBottomTab.RECORDINGS) {
+                        CeramicCircleActionButton(
+                            icon = Icons.Rounded.Dialpad,
+                            contentDescription = "Open T9 Smart Dialpad",
+                            size = 62.dp,
+                            containerColor = palette.terracotta,
+                            contentColor = palette.onAccent,
+                            borderColor = palette.terracottaDark,
+                            onClick = { showT9Dialpad = true },
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 20.dp, bottom = 18.dp),
+                            testTag = "floating_dialpad_fab"
+                        )
+                    }
 
-                // Slide-Up T9 Smart Dialpad
-                AnimatedVisibility(
-                    visible = showT9Dialpad,
-                    enter = slideInVertically { it },
-                    exit = slideOutVertically { it },
-                    modifier = Modifier.align(Alignment.BottomCenter)
-                ) {
-                    T9SmartDialpadOverlay(
-                        query = dialpadQuery,
-                        onQueryChange = { dialpadQuery = it },
-                        contacts = contacts,
-                        defaultSimPref = settings.defaultSimPreference,
-                        onPlaceCall = { number, sim ->
-                            showT9Dialpad = false
-                            TelecomCallCoordinator.placeOutgoingCall(context, number, sim)
-                        },
-                        onClose = { showT9Dialpad = false }
-                    )
+                    // Slide-Up T9 Smart Dialpad
+                    AnimatedVisibility(
+                        visible = showT9Dialpad,
+                        enter = slideInVertically { it },
+                        exit = slideOutVertically { it },
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                    ) {
+                        T9SmartDialpadOverlay(
+                            query = dialpadQuery,
+                            onQueryChange = { dialpadQuery = it },
+                            contacts = contacts,
+                            telephonyProfile = telephonyProfile,
+                            defaultSimPref = settings.defaultSimPreference,
+                            onPlaceCall = { number, sim -> handlePlaceCall(number, sim) },
+                            onClose = { showT9Dialpad = false }
+                        )
+                    }
                 }
             }
         }
     }
 
-    // Clear Call History Confirmation Dialog (from Google Phone 3-dot menu)
+    // Clear Call History Confirmation Dialog
     if (showClearHistoryConfirmDialog) {
         AlertDialog(
             onDismissRequest = { showClearHistoryConfirmDialog = false },
-            containerColor = SculptedClaySurface,
+            containerColor = palette.surface,
             title = {
                 Text(
                     text = "Clear call history?",
                     fontFamily = PlusJakartaSansFamily,
                     fontWeight = FontWeight.Bold,
-                    color = WarmSlateCharcoal
+                    color = palette.textPrimary
                 )
             },
             text = {
                 Text(
-                    text = "This will delete all call history entries from your Recents tab. Saved audio recordings in your Vault are preserved.",
+                    text = "This deletes all call history entries from your Recents tab. Saved audio recordings in your Vault are kept.",
                     fontFamily = PlusJakartaSansFamily,
                     fontSize = 13.5.sp,
-                    color = WarmUmberSecondary
+                    color = palette.textSecondary
                 )
             },
             confirmButton = {
                 TactileClayPillButton(
                     text = "Clear History",
                     icon = Icons.Rounded.DeleteOutline,
-                    containerColor = JarvisTerracotta,
-                    contentColor = SculptedClayHighlight,
+                    containerColor = palette.terracotta,
+                    contentColor = palette.onAccent,
                     onClick = {
                         showClearHistoryConfirmDialog = false
                         scope.launch { repo.clearAllCallHistory() }
@@ -528,7 +585,7 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
             },
             dismissButton = {
                 TextButton(onClick = { showClearHistoryConfirmDialog = false }) {
-                    Text("Cancel", color = WarmUmberSecondary)
+                    Text("Cancel", color = palette.textSecondary)
                 }
             }
         )
@@ -543,10 +600,9 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
             contact = latestContact,
             callHistory = callLogs,
             isBlocked = blockedSet.contains(norm),
+            telephonyProfile = telephonyProfile,
             onDismiss = { selectedProfileContact = null },
-            onPlaceCall = { number, sim ->
-                TelecomCallCoordinator.placeOutgoingCall(context, number, sim)
-            },
+            onPlaceCall = { number, sim -> handlePlaceCall(number, sim) },
             onToggleFavorite = { contact ->
                 scope.launch { repo.toggleFavorite(contact) }
             },
@@ -574,6 +630,7 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
     if (showContactEditor) {
         ContactEditorDialog(
             initialContact = editingContact,
+            telephonyProfile = telephonyProfile,
             onDismiss = { showContactEditor = false },
             onConfirm = { id, name, phone, fav, sim ->
                 scope.launch {
@@ -590,13 +647,16 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
         )
     }
 
-    // First-Launch Default Phone Setup Modal Sheet
+    // System Roles & Permissions Setup Sheet
     if (showSetupRoleSheet) {
         val setupSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
-            onDismissRequest = { showSetupRoleSheet = false },
+            onDismissRequest = {
+                showSetupRoleSheet = false
+                roleSheetNotice = null
+            },
             sheetState = setupSheetState,
-            containerColor = WarmCottonCanvas
+            containerColor = palette.canvas
         ) {
             Column(
                 modifier = Modifier
@@ -610,39 +670,46 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
                     fontFamily = PlusJakartaSansFamily,
                     fontWeight = FontWeight.Bold,
                     fontSize = 20.sp,
-                    color = WarmSlateCharcoal
+                    color = palette.textPrimary
                 )
                 Text(
-                    text = "Enable system roles so JARVIS Phone handles all incoming calls, Caller ID screening, and background call recording reliably.",
+                    text = roleSheetNotice
+                        ?: "Enable system roles so JARVIS Phone handles incoming and outgoing calls, Caller ID screening, and call recording reliably.",
                     fontFamily = PlusJakartaSansFamily,
                     fontSize = 13.sp,
-                    color = WarmUmberSecondary
+                    color = if (roleSheetNotice != null) palette.terracottaDark else palette.textSecondary
                 )
                 TactileClayPillButton(
                     text = if (isDefaultDialer) "Default Phone App (Active)" else "Set as Default Phone App",
-                    containerColor = if (isDefaultDialer) JarvisEmeraldSoft else JarvisTerracotta,
-                    contentColor = if (isDefaultDialer) JarvisEmeraldDark else SculptedClayHighlight,
+                    containerColor = if (isDefaultDialer) palette.emeraldSoft else palette.terracotta,
+                    contentColor = if (isDefaultDialer) palette.emeraldDark else palette.onAccent,
                     onClick = { requestDefaultDialerRole() },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth(),
+                    testTag = "sheet_set_default_dialer_button"
                 )
                 TactileClayPillButton(
                     text = if (isCallScreeningHeld) "Caller ID & Spam (Active)" else "Enable Call Screening Role",
-                    containerColor = if (isCallScreeningHeld) JarvisEmeraldSoft else SculptedClaySurface,
-                    contentColor = if (isCallScreeningHeld) JarvisEmeraldDark else WarmSlateCharcoal,
+                    containerColor = if (isCallScreeningHeld) palette.emeraldSoft else palette.surface,
+                    contentColor = if (isCallScreeningHeld) palette.emeraldDark else palette.textPrimary,
                     onClick = { requestCallScreeningRole() },
                     modifier = Modifier.fillMaxWidth()
                 )
                 TactileClayPillButton(
                     text = "Grant Contacts, Call Log & Audio Permissions",
-                    containerColor = SculptedClaySurface,
+                    containerColor = palette.surface,
+                    contentColor = palette.textPrimary,
                     onClick = { requestRuntimePermissions() },
                     modifier = Modifier.fillMaxWidth()
                 )
                 TactileClayPillButton(
-                    text = if (isBatteryUnrestricted) "Battery Optimization (Unrestricted)" else "Allow Unrestricted Battery (Motorola)",
-                    containerColor = if (isBatteryUnrestricted) JarvisEmeraldSoft else WarmCottonRecessed,
-                    contentColor = if (isBatteryUnrestricted) JarvisEmeraldDark else WarmSlateCharcoal,
-                    onClick = { requestMotorolaUnrestrictedBattery() },
+                    text = if (isBatteryUnrestricted) {
+                        "Battery Optimization (Unrestricted)"
+                    } else {
+                        "Allow Unrestricted Battery (${telephonyProfile.manufacturerLabel})"
+                    },
+                    containerColor = if (isBatteryUnrestricted) palette.emeraldSoft else palette.recessed,
+                    contentColor = if (isBatteryUnrestricted) palette.emeraldDark else palette.textPrimary,
+                    onClick = { requestUnrestrictedBattery() },
                     modifier = Modifier.fillMaxWidth()
                 )
             }
@@ -651,9 +718,8 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
 }
 
 /**
- * Unified Google Dialer Sculpted Search Bar:
- * Single calm ceramic search bar with Bridge status indicator dot, optional setup shield,
- * direct Settings gear, and Google Phone's 3-Dot Overflow Menu.
+ * Clean Material 3 Google Phone Search Bar with subtle bridge status dot,
+ * Default Dialer prompt icon when needed, Settings shortcut, and 3-dot overflow menu.
  */
 @Composable
 private fun UnifiedDialerSearchBar(
@@ -666,6 +732,7 @@ private fun UnifiedDialerSearchBar(
     onRequestClearCallHistory: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
+    val palette = JarvisTheme.colors
     var showOverflowMenu by remember { mutableStateOf(false) }
 
     SculptedClayCard(
@@ -674,7 +741,7 @@ private fun UnifiedDialerSearchBar(
             .padding(horizontal = 16.dp, vertical = 6.dp)
             .testTag("unified_dialer_search_bar"),
         cornerRadius = 28.dp,
-        containerColor = SculptedClaySurface,
+        containerColor = palette.surface,
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
     ) {
         Row(
@@ -687,7 +754,7 @@ private fun UnifiedDialerSearchBar(
             Icon(
                 imageVector = Icons.Rounded.Search,
                 contentDescription = "Search",
-                tint = WarmUmberSecondary,
+                tint = palette.textSecondary,
                 modifier = Modifier.size(20.dp)
             )
 
@@ -695,11 +762,12 @@ private fun UnifiedDialerSearchBar(
                 value = query,
                 onValueChange = onQueryChange,
                 singleLine = true,
+                cursorBrush = SolidColor(palette.terracotta),
                 textStyle = TextStyle(
                     fontFamily = PlusJakartaSansFamily,
                     fontWeight = FontWeight.Medium,
                     fontSize = 14.5.sp,
-                    color = WarmSlateCharcoal
+                    color = palette.textPrimary
                 ),
                 modifier = Modifier
                     .weight(1f)
@@ -710,7 +778,7 @@ private fun UnifiedDialerSearchBar(
                             text = "Search contacts & places",
                             fontFamily = PlusJakartaSansFamily,
                             fontSize = 14.5.sp,
-                            color = WarmTaupeMuted
+                            color = palette.textMuted
                         )
                     }
                     inner()
@@ -725,17 +793,17 @@ private fun UnifiedDialerSearchBar(
                     Icon(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "Clear Search",
-                        tint = WarmUmberSecondary,
+                        tint = palette.textSecondary,
                         modifier = Modifier.size(18.dp)
                     )
                 }
             } else {
-                // Subtle Bridge Connection Status Dot
+                // Subtle Bridge Connection Indicator Dot
                 Box(
                     modifier = Modifier
-                        .size(9.dp)
+                        .size(8.dp)
                         .clip(CircleShape)
-                        .background(if (isBridgeConnected) JarvisEmerald else WarmTaupeMuted)
+                        .background(if (isBridgeConnected) palette.emerald else palette.textMuted.copy(alpha = 0.55f))
                         .clickable { onOpenSettings() }
                 )
 
@@ -749,7 +817,7 @@ private fun UnifiedDialerSearchBar(
                         Icon(
                             imageVector = Icons.Rounded.Shield,
                             contentDescription = "Set Default Phone App",
-                            tint = JarvisAmberDark,
+                            tint = palette.amberDark,
                             modifier = Modifier.size(19.dp)
                         )
                     }
@@ -764,12 +832,11 @@ private fun UnifiedDialerSearchBar(
                     Icon(
                         imageVector = Icons.Rounded.Settings,
                         contentDescription = "Open Settings",
-                        tint = WarmSlateCharcoal,
+                        tint = palette.textPrimary,
                         modifier = Modifier.size(19.dp)
                     )
                 }
 
-                // Google Phone 3-Dot Overflow Menu
                 Box {
                     IconButton(
                         onClick = { showOverflowMenu = true },
@@ -780,7 +847,7 @@ private fun UnifiedDialerSearchBar(
                         Icon(
                             imageVector = Icons.Rounded.MoreVert,
                             contentDescription = "More options",
-                            tint = WarmSlateCharcoal,
+                            tint = palette.textPrimary,
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -788,7 +855,7 @@ private fun UnifiedDialerSearchBar(
                     DropdownMenu(
                         expanded = showOverflowMenu,
                         onDismissRequest = { showOverflowMenu = false },
-                        containerColor = SculptedClaySurface
+                        containerColor = palette.surface
                     ) {
                         DropdownMenuItem(
                             text = {
@@ -796,14 +863,14 @@ private fun UnifiedDialerSearchBar(
                                     text = "Call history",
                                     fontFamily = PlusJakartaSansFamily,
                                     fontWeight = FontWeight.Medium,
-                                    color = WarmSlateCharcoal
+                                    color = palette.textPrimary
                                 )
                             },
                             leadingIcon = {
                                 Icon(
                                     imageVector = Icons.Rounded.History,
                                     contentDescription = "Call history",
-                                    tint = WarmUmberSecondary
+                                    tint = palette.textSecondary
                                 )
                             },
                             onClick = {
@@ -817,14 +884,14 @@ private fun UnifiedDialerSearchBar(
                                     text = "Clear call history",
                                     fontFamily = PlusJakartaSansFamily,
                                     fontWeight = FontWeight.Medium,
-                                    color = JarvisTerracottaDark
+                                    color = palette.terracottaDark
                                 )
                             },
                             leadingIcon = {
                                 Icon(
                                     imageVector = Icons.Rounded.DeleteOutline,
                                     contentDescription = "Clear call history",
-                                    tint = JarvisTerracottaDark
+                                    tint = palette.terracottaDark
                                 )
                             },
                             onClick = {
@@ -835,17 +902,17 @@ private fun UnifiedDialerSearchBar(
                         DropdownMenuItem(
                             text = {
                                 Text(
-                                    text = "JARVIS AI Bridge",
+                                    text = "JARVIS Voice Bridge",
                                     fontFamily = PlusJakartaSansFamily,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = JarvisEmeraldDark
+                                    color = palette.emeraldDark
                                 )
                             },
                             leadingIcon = {
                                 Icon(
-                                    imageVector = Icons.Rounded.AutoAwesome,
-                                    contentDescription = "JARVIS AI Bridge",
-                                    tint = JarvisEmerald
+                                    imageVector = Icons.Rounded.Hub,
+                                    contentDescription = "JARVIS Voice Bridge",
+                                    tint = palette.emerald
                                 )
                             },
                             onClick = {
@@ -859,35 +926,14 @@ private fun UnifiedDialerSearchBar(
                                     text = "Settings",
                                     fontFamily = PlusJakartaSansFamily,
                                     fontWeight = FontWeight.Medium,
-                                    color = WarmSlateCharcoal
+                                    color = palette.textPrimary
                                 )
                             },
                             leadingIcon = {
                                 Icon(
                                     imageVector = Icons.Rounded.Settings,
                                     contentDescription = "Settings",
-                                    tint = WarmUmberSecondary
-                                )
-                            },
-                            onClick = {
-                                showOverflowMenu = false
-                                onOpenSettings()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = "Help & diagnostics",
-                                    fontFamily = PlusJakartaSansFamily,
-                                    fontWeight = FontWeight.Medium,
-                                    color = WarmSlateCharcoal
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Hub,
-                                    contentDescription = "Help & diagnostics",
-                                    tint = WarmUmberSecondary
+                                    tint = palette.textSecondary
                                 )
                             },
                             onClick = {
@@ -909,6 +955,7 @@ private fun GlobalSearchResultsList(
     onPlaceCall: (String, Int) -> Unit,
     onOpenContactDetail: (ContactEntity) -> Unit
 ) {
+    val palette = JarvisTheme.colors
     val results = remember(query, contacts) {
         contacts.filter {
             it.name.contains(query, ignoreCase = true) ||
@@ -930,14 +977,14 @@ private fun GlobalSearchResultsList(
                 fontWeight = FontWeight.Bold,
                 fontSize = 11.sp,
                 letterSpacing = 1.sp,
-                color = WarmTaupeMuted,
+                color = palette.textMuted,
                 modifier = Modifier.padding(start = 6.dp, bottom = 2.dp)
             )
         }
         items(results, key = { it.id }) { contact ->
             SculptedClayCard(
                 modifier = Modifier.fillMaxWidth(),
-                cornerRadius = 22.dp,
+                cornerRadius = 20.dp,
                 onClick = { onOpenContactDetail(contact) },
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp)
             ) {
@@ -958,13 +1005,13 @@ private fun GlobalSearchResultsList(
                                 fontFamily = PlusJakartaSansFamily,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 15.sp,
-                                color = WarmSlateCharcoal
+                                color = palette.textPrimary
                             )
                             Text(
                                 text = contact.phoneNumber,
                                 fontFamily = JetBrainsMonoFamily,
                                 fontSize = 12.sp,
-                                color = WarmUmberSecondary
+                                color = palette.textSecondary
                             )
                         }
                     }
@@ -972,8 +1019,8 @@ private fun GlobalSearchResultsList(
                         icon = Icons.Rounded.Call,
                         contentDescription = "Call ${contact.name}",
                         size = 42.dp,
-                        containerColor = JarvisEmeraldSoft,
-                        contentColor = JarvisEmeraldDark,
+                        containerColor = palette.emeraldSoft,
+                        contentColor = palette.emeraldDark,
                         onClick = { onPlaceCall(contact.phoneNumber, 1) }
                     )
                 }
@@ -983,21 +1030,24 @@ private fun GlobalSearchResultsList(
 }
 
 /**
- * Spacious 4-Tab Sculpted Ceramic Bottom Navigation Dock:
- * Stacked Material Rounded icon inside an active Terracotta capsule above crisp 11sp label.
+ * Clean Flat Material 3 Bottom Navigation Bar with Warm Terracotta active pill
+ * and edge-to-edge navigation bar safe insets.
  */
 @Composable
-private fun SculptedClayBottomDock(
+private fun FlatMaterialBottomNavDock(
     currentTab: JarvisBottomTab,
-    onSelectTab: (JarvisBottomTab) -> Unit
+    onSelectTab: (JarvisBottomTab) -> Unit,
+    modifier: Modifier = Modifier
 ) {
+    val palette = JarvisTheme.colors
+
     SculptedClayCard(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
             .padding(horizontal = 16.dp, vertical = 8.dp),
         cornerRadius = 28.dp,
-        containerColor = SculptedClaySurface,
+        containerColor = palette.surface,
         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
     ) {
         Row(
@@ -1020,14 +1070,14 @@ private fun SculptedClayBottomDock(
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))
-                            .background(if (selected) JarvisTerracottaSoft else WarmCottonCanvas.copy(alpha = 0f))
+                            .background(if (selected) palette.terracottaSoft else palette.canvas.copy(alpha = 0f))
                             .padding(horizontal = 18.dp, vertical = 5.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = tab.icon,
                             contentDescription = tab.title,
-                            tint = if (selected) JarvisTerracotta else WarmUmberSecondary,
+                            tint = if (selected) palette.terracotta else palette.textSecondary,
                             modifier = Modifier.size(22.dp)
                         )
                     }
@@ -1036,7 +1086,7 @@ private fun SculptedClayBottomDock(
                         fontFamily = PlusJakartaSansFamily,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         fontSize = 11.sp,
-                        color = if (selected) JarvisTerracottaDark else WarmUmberSecondary,
+                        color = if (selected) palette.terracottaDark else palette.textSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
