@@ -420,6 +420,14 @@ fun NativeInCallScreen(
                             fontSize = 14.5.sp,
                             color = palette.textSecondary
                         )
+                    } else if (session.phoneNumber.isNotBlank()) {
+                        Text(
+                            text = com.rupam.jarvis.phone.data.PhoneNumberMatcher.unsavedNumberSubtitle(session.phoneNumber),
+                            fontFamily = PlusJakartaSansFamily,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 13.sp,
+                            color = palette.textSecondary
+                        )
                     }
 
                     val stateLabel = when (session.state) {

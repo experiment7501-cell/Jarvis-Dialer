@@ -80,20 +80,25 @@ object T9PredictiveMatcher {
 
     fun filterContactsByT9Query(query: String, contacts: List<ContactEntity>): List<ContactEntity> {
         val cleanQuery = query.trim()
-        if (cleanQuery.isEmpty()) return emptyList()
+        if (cleanQuery.isEmpty() || com.rupam.jarvis.phone.data.PhoneNumberMatcher.isUssdOrMmiCode(cleanQuery)) {
+            return emptyList()
+        }
         val digitsOnly = cleanQuery.filter { it.isDigit() }
+        if (digitsOnly.isEmpty()) return emptyList()
 
         return contacts.filter { contact ->
             val t9Name = nameToT9Digits(contact.name)
-            val numberMatch = contact.normalizedNumber.contains(digitsOnly.ifEmpty { cleanQuery }) ||
+            val numberMatch = contact.normalizedNumber.contains(digitsOnly) ||
                 contact.phoneNumber.contains(cleanQuery)
-            val t9Match = digitsOnly.isNotEmpty() && t9Name.contains(digitsOnly)
+            val t9Match = t9Name.contains(digitsOnly)
             t9Match || numberMatch
         }.sortedByDescending { contact ->
             val t9Name = nameToT9Digits(contact.name)
             when {
-                digitsOnly.isNotEmpty() && t9Name.startsWith(digitsOnly) -> 3
-                digitsOnly.isNotEmpty() && t9Name.contains(digitsOnly) -> 2
+                t9Name.startsWith(digitsOnly) -> 4
+                contact.normalizedNumber.startsWith(digitsOnly) ||
+                    contact.normalizedNumber.takeLast(10).startsWith(digitsOnly) -> 3
+                t9Name.contains(digitsOnly) -> 2
                 else -> 1
             }
         }

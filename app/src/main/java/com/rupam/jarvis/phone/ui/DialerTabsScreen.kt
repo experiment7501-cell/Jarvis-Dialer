@@ -91,6 +91,7 @@ import com.rupam.jarvis.phone.data.CallLogEntity
 import com.rupam.jarvis.phone.data.ContactEntity
 import com.rupam.jarvis.phone.data.JarvisPhoneSettings
 import com.rupam.jarvis.phone.data.PhoneDataRepository
+import com.rupam.jarvis.phone.data.PhoneNumberMatcher
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -138,10 +139,11 @@ object SmartRecentsGrouper {
         for ((section, sectionLogs) in buckets) {
             val collapsed = mutableListOf<GroupedRecentCall>()
             for (log in sectionLogs) {
-                val norm = PhoneDataRepository.normalizePhoneDigits(log.phoneNumber)
+                val canonicalKey = PhoneNumberMatcher.canonicalKey(log.phoneNumber)
                 val last = collapsed.lastOrNull()
                 if (last != null &&
-                    PhoneDataRepository.normalizePhoneDigits(last.primaryLog.phoneNumber) == norm &&
+                    canonicalKey.isNotBlank() &&
+                    PhoneNumberMatcher.canonicalKey(last.primaryLog.phoneNumber) == canonicalKey &&
                     last.primaryLog.callType == log.callType
                 ) {
                     collapsed[collapsed.lastIndex] = last.copy(
@@ -195,17 +197,28 @@ fun FavoritesTabScreen(
     val favoriteRows = remember(favorites) { favorites.chunked(2) }
 
     val frequents = remember(callLogs, contacts, favorites) {
-        val favNorms = favorites.map { it.normalizedNumber.takeLast(10) }.toSet()
+        val favKeys = favorites
+            .map { PhoneNumberMatcher.canonicalKey(it.phoneNumber.ifBlank { it.normalizedNumber }) }
+            .filter { it.isNotBlank() }
+            .toSet()
         callLogs
-            .groupBy { PhoneDataRepository.normalizePhoneDigits(it.phoneNumber).takeLast(10) }
-            .filter { (normKey, _) -> normKey.isNotBlank() && !favNorms.contains(normKey) }
-            .map { (normKey, logsForNumber) ->
+            .groupBy { PhoneNumberMatcher.canonicalKey(it.phoneNumber) }
+            .filter { (key, _) -> key.isNotBlank() && !favKeys.contains(key) }
+            .map { (key, logsForNumber) ->
                 val latest = logsForNumber.first()
-                val match = contacts.find { it.normalizedNumber.takeLast(10) == normKey }
+                val match = PhoneNumberMatcher.findBestMatchingContact(latest.phoneNumber, contacts)
+                val safeDisplayName = match?.name
+                    ?: if (PhoneNumberMatcher.isShortServiceCode(latest.phoneNumber) ||
+                        PhoneNumberMatcher.isUssdOrMmiCode(latest.phoneNumber)
+                    ) {
+                        latest.phoneNumber
+                    } else {
+                        latest.callerName.ifBlank { latest.phoneNumber }
+                    }
                 FrequentCallerItem(
-                    displayName = match?.name ?: latest.callerName,
+                    displayName = safeDisplayName,
                     phoneNumber = match?.phoneNumber ?: latest.phoneNumber,
-                    normalizedNumber = normKey,
+                    normalizedNumber = key,
                     callCount = logsForNumber.size,
                     simSlot = match?.simPreference ?: latest.simSlot,
                     matchingContact = match
@@ -526,22 +539,29 @@ fun RecentsTabScreen(
     var expandedLogId by remember { mutableStateOf<Long?>(null) }
     var filterType by remember { mutableStateOf("ALL") }
 
-    val blockedSet = remember(blockedNumbers) {
-        blockedNumbers.map { it.normalizedNumber }.toSet()
+    val blockedKeySet = remember(blockedNumbers) {
+        blockedNumbers
+            .map { PhoneNumberMatcher.canonicalKey(it.rawNumber.ifBlank { it.normalizedNumber }) }
+            .filter { it.isNotBlank() }
+            .toSet()
     }
 
-    val contactNormSet = remember(contacts) {
-        contacts.map { it.normalizedNumber.takeLast(10) }.toSet()
+    val contactKeySet = remember(contacts) {
+        contacts
+            .map { PhoneNumberMatcher.canonicalKey(it.phoneNumber.ifBlank { it.normalizedNumber }) }
+            .filter { it.isNotBlank() }
+            .toSet()
     }
 
-    val filteredLogs = remember(callLogs, filterType, contactNormSet) {
+    val filteredLogs = remember(callLogs, filterType, contactKeySet) {
         callLogs.filter { log ->
             when (filterType) {
                 "AI" -> log.aiHandled
                 "MISSED" -> log.callType == "MISSED" || log.callType == "REJECTED"
-                "CONTACTS" -> contactNormSet.contains(
-                    PhoneDataRepository.normalizePhoneDigits(log.phoneNumber).takeLast(10)
-                )
+                "CONTACTS" -> {
+                    val key = PhoneNumberMatcher.canonicalKey(log.phoneNumber)
+                    key.isNotBlank() && contactKeySet.contains(key)
+                }
                 "RECORDED" -> log.recordingId != null
                 else -> true
             }
@@ -655,16 +675,29 @@ fun RecentsTabScreen(
                     items(groupedItems, key = { it.primaryLog.id }) { grouped ->
                         val log = grouped.primaryLog
                         val isExpanded = expandedLogId == log.id
-                        val norm = PhoneDataRepository.normalizePhoneDigits(log.phoneNumber)
-                        val isBlocked = blockedSet.contains(norm)
+                        val norm = PhoneNumberMatcher.normalizeDigits(log.phoneNumber)
+                        val logCanonicalKey = PhoneNumberMatcher.canonicalKey(log.phoneNumber)
+                        val isBlocked = (logCanonicalKey.isNotBlank() && blockedKeySet.contains(logCanonicalKey)) ||
+                            blockedNumbers.any {
+                                PhoneNumberMatcher.areSameNumber(log.phoneNumber, it.rawNumber) ||
+                                    PhoneNumberMatcher.areSameNumber(norm, it.normalizedNumber)
+                            }
                         val timeStr = remember(log.timestamp) {
                             SimpleDateFormat("hh:mm a", Locale.US).format(Date(log.timestamp))
                         }
-                        val matchingContact = remember(contacts, norm) {
-                            contacts.find { it.normalizedNumber.takeLast(10) == norm.takeLast(10) }
+                        val matchingContact = remember(contacts, log.phoneNumber) {
+                            PhoneNumberMatcher.findBestMatchingContact(log.phoneNumber, contacts)
                         }
-                        val formattedCallerName = remember(log.callerName, settings.nameFormat) {
-                            PhoneDataRepository.formatContactDisplayName(log.callerName, settings.nameFormat)
+                        val effectiveCallerName = remember(matchingContact, log.callerName, log.phoneNumber) {
+                            when {
+                                matchingContact != null -> matchingContact.name
+                                PhoneNumberMatcher.isShortServiceCode(log.phoneNumber) ||
+                                    PhoneNumberMatcher.isUssdOrMmiCode(log.phoneNumber) -> log.phoneNumber
+                                else -> log.callerName.ifBlank { log.phoneNumber }
+                            }
+                        }
+                        val formattedCallerName = remember(effectiveCallerName, settings.nameFormat) {
+                            PhoneDataRepository.formatContactDisplayName(effectiveCallerName, settings.nameFormat)
                         }
 
                         SculptedClayCard(
@@ -687,7 +720,7 @@ fun RecentsTabScreen(
                                         modifier = Modifier.weight(1f)
                                     ) {
                                         AvatarClayMedallion(
-                                            name = log.callerName,
+                                            name = effectiveCallerName,
                                             size = 46.dp,
                                             accentColor = when {
                                                 log.callType == "MISSED" || log.callType == "REJECTED" -> palette.terracotta
@@ -1302,11 +1335,9 @@ fun ContactDetailProfileSheet(
     val palette = JarvisTheme.colors
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val norm = PhoneDataRepository.normalizePhoneDigits(contact.phoneNumber)
-
-    val matchingCalls = remember(callHistory, norm) {
+    val matchingCalls = remember(callHistory, contact.phoneNumber) {
         callHistory.filter {
-            PhoneDataRepository.normalizePhoneDigits(it.phoneNumber).takeLast(10) == norm.takeLast(10)
+            PhoneNumberMatcher.areSameNumber(it.phoneNumber, contact.phoneNumber)
         }.take(6)
     }
 

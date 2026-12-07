@@ -220,4 +220,77 @@ class ExampleUnitTest {
         assertTrue(multiCallDirective is CallNotificationDirective.ShowOngoing)
         assertEquals("Arjun Mehta", (multiCallDirective as CallNotificationDirective.ShowOngoing).displayName)
     }
+
+    @Test
+    fun phoneNumberMatcher_neverFalselyMatchesShortcodesUssdTollFreeOrDifferentCountries() {
+        val contacts = listOf(
+            ContactEntity(
+                id = 1,
+                name = "Arnab",
+                phoneNumber = "+91 98301 62045",
+                normalizedNumber = "919830162045"
+            ),
+            ContactEntity(
+                id = 2,
+                name = "US Friend",
+                phoneNumber = "+1 98301 62045",
+                normalizedNumber = "19830162045"
+            ),
+            ContactEntity(
+                id = 3,
+                name = "Priya",
+                phoneNumber = "8008899999",
+                normalizedNumber = "8008899999"
+            )
+        )
+
+        // 1. Shortcode "198" is a substring of "919830162045" -> MUST NEVER match Arnab!
+        assertFalse(com.rupam.jarvis.phone.data.PhoneNumberMatcher.areSameNumber("198", "+91 98301 62045"))
+        assertEquals(null, com.rupam.jarvis.phone.data.PhoneNumberMatcher.findBestMatchingContact("198", contacts))
+        assertEquals(null, com.rupam.jarvis.phone.data.PhoneNumberMatcher.findBestMatchingContact("121", contacts))
+        assertEquals(null, com.rupam.jarvis.phone.data.PhoneNumberMatcher.findBestMatchingContact("100", contacts))
+        assertEquals(null, com.rupam.jarvis.phone.data.PhoneNumberMatcher.findBestMatchingContact("199", contacts))
+
+        // 2. USSD / MMI codes -> MUST NEVER match any contact
+        assertTrue(com.rupam.jarvis.phone.data.PhoneNumberMatcher.isUssdOrMmiCode("*121#"))
+        assertEquals("", com.rupam.jarvis.phone.data.PhoneNumberMatcher.normalizeDigits("*121#"))
+        assertEquals(null, com.rupam.jarvis.phone.data.PhoneNumberMatcher.findBestMatchingContact("*121#", contacts))
+
+        // 3. Toll-free 18008899999 -> MUST NEVER collide with 10-digit mobile 8008899999
+        assertFalse(com.rupam.jarvis.phone.data.PhoneNumberMatcher.areSameNumber("1800-889-9999", "8008899999"))
+        assertEquals(null, com.rupam.jarvis.phone.data.PhoneNumberMatcher.findBestMatchingContact("1800-889-9999", contacts))
+
+        // 4. 7-digit local landline -> MUST NEVER match 10/12-digit mobile
+        assertFalse(com.rupam.jarvis.phone.data.PhoneNumberMatcher.areSameNumber("3016204", "+91 98301 62045"))
+
+        // 5. Private / blank -> MUST NEVER match
+        assertFalse(com.rupam.jarvis.phone.data.PhoneNumberMatcher.areSameNumber("", "+91 98301 62045"))
+        assertEquals(null, com.rupam.jarvis.phone.data.PhoneNumberMatcher.findBestMatchingContact("", contacts))
+
+        // 6. Different explicit international country codes (+91 vs +1) -> MUST NOT collide
+        assertFalse(com.rupam.jarvis.phone.data.PhoneNumberMatcher.areSameNumber("+91 98301 62045", "+1 98301 62045"))
+
+        // 7. Legitimate formatting variants (+91, trunk 0, plain 10-digit) -> MUST MATCH Arnab
+        assertTrue(com.rupam.jarvis.phone.data.PhoneNumberMatcher.areSameNumber("9830162045", "+91 98301 62045"))
+        assertTrue(com.rupam.jarvis.phone.data.PhoneNumberMatcher.areSameNumber("09830162045", "+91 98301 62045"))
+        assertEquals(
+            "Arnab",
+            com.rupam.jarvis.phone.data.PhoneNumberMatcher.findBestMatchingContact("9830162045", contacts)?.name
+        )
+        assertEquals(
+            "Arnab",
+            com.rupam.jarvis.phone.data.PhoneNumberMatcher.findBestMatchingContact("09830162045", contacts)?.name
+        )
+
+        // 8. Canonical keys collapse +91 / 0 / 10-digit together while isolating 198
+        assertEquals(
+            com.rupam.jarvis.phone.data.PhoneNumberMatcher.canonicalKey("+91 98301 62045"),
+            com.rupam.jarvis.phone.data.PhoneNumberMatcher.canonicalKey("9830162045")
+        )
+        assertEquals(
+            com.rupam.jarvis.phone.data.PhoneNumberMatcher.canonicalKey("09830162045"),
+            com.rupam.jarvis.phone.data.PhoneNumberMatcher.canonicalKey("9830162045")
+        )
+        assertEquals("short:198", com.rupam.jarvis.phone.data.PhoneNumberMatcher.canonicalKey("198"))
+    }
 }

@@ -91,7 +91,7 @@ interface JarvisPhoneDao {
     @Query("SELECT * FROM contacts ORDER BY name COLLATE NOCASE ASC")
     suspend fun getAllContactsSync(): List<ContactEntity>
 
-    @Query("SELECT * FROM contacts WHERE normalizedNumber LIKE '%' || :digits || '%' LIMIT 1")
+    @Query("SELECT * FROM contacts WHERE normalizedNumber = :digits LIMIT 1")
     suspend fun findContactByNumber(digits: String): ContactEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -115,6 +115,9 @@ interface JarvisPhoneDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertCallLog(log: CallLogEntity): Long
+
+    @Query("UPDATE call_logs SET callerName = :callerName WHERE id = :id")
+    suspend fun updateCallLogCallerName(id: Long, callerName: String)
 
     @Query("UPDATE call_logs SET recordingId = :recordingId, aiHandled = :aiHandled WHERE callId = :callId")
     suspend fun attachRecordingToCallLog(callId: String, recordingId: Long, aiHandled: Boolean)

@@ -597,11 +597,14 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
     val activeProfile = selectedProfileContact
     if (activeProfile != null) {
         val latestContact = contacts.find { it.id == activeProfile.id && activeProfile.id > 0L } ?: activeProfile
-        val norm = PhoneDataRepository.normalizePhoneDigits(latestContact.phoneNumber)
+        val isContactBlocked = blockedNumbers.any { blocked ->
+            com.rupam.jarvis.phone.data.PhoneNumberMatcher.areSameNumber(latestContact.phoneNumber, blocked.rawNumber) ||
+                com.rupam.jarvis.phone.data.PhoneNumberMatcher.areSameNumber(latestContact.normalizedNumber, blocked.normalizedNumber)
+        }
         ContactDetailProfileSheet(
             contact = latestContact,
             callHistory = callLogs,
-            isBlocked = blockedSet.contains(norm),
+            isBlocked = isContactBlocked,
             telephonyProfile = telephonyProfile,
             onDismiss = { selectedProfileContact = null },
             onPlaceCall = { number, sim -> handlePlaceCall(number, sim) },

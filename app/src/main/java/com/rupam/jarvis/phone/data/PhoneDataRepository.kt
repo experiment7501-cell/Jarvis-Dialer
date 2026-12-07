@@ -6,6 +6,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.database.ContentObserver
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.CallLog
@@ -135,6 +136,7 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
             purgeLegacyPrototypeDataIfPresent()
             registerSystemObserversIfPermitted()
             syncSystemContactsAndCallLog()
+            repairCorruptedCallLogsIfNeeded()
         }
     }
 
@@ -302,32 +304,101 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
     }
 
     suspend fun resolveCallerName(phoneNumber: String): String = withContext(Dispatchers.IO) {
-        val norm = normalizePhoneDigits(phoneNumber)
-        if (norm.isBlank()) return@withContext phoneNumber.ifBlank { "Private Number" }
-        val local = dao.findContactByNumber(norm)
-        if (local != null) return@withContext local.name
+        val trimmed = phoneNumber.trim()
+        if (trimmed.isEmpty()) return@withContext "Private Number"
+        if (PhoneNumberMatcher.isUssdOrMmiCode(trimmed)) return@withContext trimmed
 
-        val all = dao.getAllContactsSync()
-        val tail10 = norm.takeLast(10)
-        if (tail10.length >= 7) {
-            all.find { it.normalizedNumber.takeLast(10) == tail10 }?.let { return@withContext it.name }
+        val norm = PhoneNumberMatcher.normalizeDigits(trimmed)
+        if (norm.isEmpty()) return@withContext trimmed
+
+        // Layer 1a: Exact indexed Room lookup
+        val exactLocal = dao.findContactByNumber(norm)
+        if (exactLocal != null && exactLocal.name.isNotBlank()) {
+            return@withContext exactLocal.name
         }
-        return@withContext phoneNumber
+
+        // Layer 1b: Strict canonical Room match (handles +91 / trunk 0 safely, never substring-matches shortcodes)
+        val allContacts = dao.getAllContactsSync()
+        PhoneNumberMatcher.findBestMatchingContact(trimmed, allContacts)?.let { contact ->
+            if (contact.name.isNotBlank()) return@withContext contact.name
+        }
+
+        // Layer 2: Official Android ContactsContract.PhoneLookup fallback (double-verified with PhoneNumberMatcher)
+        if (hasContactsPermission()) {
+            lookupSystemContactNameVerified(trimmed)?.let { return@withContext it }
+        }
+
+        return@withContext trimmed
+    }
+
+    private fun lookupSystemContactNameVerified(phoneNumber: String): String? {
+        return try {
+            val lookupUri = Uri.withAppendedPath(
+                ContactsContract.PhoneLookup.CONTENT_FILTER_URI,
+                Uri.encode(phoneNumber)
+            )
+            val projection = arrayOf(
+                ContactsContract.PhoneLookup.DISPLAY_NAME,
+                ContactsContract.PhoneLookup.NUMBER
+            )
+            appContext.contentResolver.query(lookupUri, projection, null, null, null)?.use { cursor ->
+                val nameIdx = cursor.getColumnIndex(ContactsContract.PhoneLookup.DISPLAY_NAME)
+                val numIdx = cursor.getColumnIndex(ContactsContract.PhoneLookup.NUMBER)
+                while (cursor.moveToNext()) {
+                    val name = if (nameIdx >= 0) cursor.getString(nameIdx)?.trim().orEmpty() else ""
+                    val matchedNum = if (numIdx >= 0) cursor.getString(numIdx)?.trim().orEmpty() else ""
+                    if (name.isNotBlank() &&
+                        matchedNum.isNotBlank() &&
+                        PhoneNumberMatcher.areSameNumber(phoneNumber, matchedNum)
+                    ) {
+                        return name
+                    }
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * One-time self-healing migration that repairs any call log rows previously corrupted
+     * by the old substring SQL lookup (e.g., shortcodes like `198` saved with an unrelated contact name).
+     */
+    private suspend fun repairCorruptedCallLogsIfNeeded() = withContext(Dispatchers.IO) {
+        try {
+            val allContacts = dao.getAllContactsSync()
+            val logs = dao.getAllCallLogsSync()
+            for (log in logs) {
+                val rawPhone = log.phoneNumber.trim()
+                if (rawPhone.isEmpty()) continue
+                val strictContact = PhoneNumberMatcher.findBestMatchingContact(rawPhone, allContacts)
+                val expectedName = when {
+                    strictContact != null -> strictContact.name
+                    PhoneNumberMatcher.isUssdOrMmiCode(rawPhone) || PhoneNumberMatcher.isShortServiceCode(rawPhone) -> rawPhone
+                    hasContactsPermission() -> lookupSystemContactNameVerified(rawPhone) ?: rawPhone
+                    else -> rawPhone
+                }
+                if (expectedName.isNotBlank() && log.callerName != expectedName) {
+                    dao.updateCallLogCallerName(log.id, expectedName)
+                }
+            }
+            prefs.edit().putBoolean("caller_id_repair_v2_done", true).apply()
+        } catch (_: Exception) {}
     }
 
     suspend fun isBlocked(phoneNumber: String): Boolean = withContext(Dispatchers.IO) {
-        val norm = normalizePhoneDigits(phoneNumber)
+        val trimmed = phoneNumber.trim()
+        if (PhoneNumberMatcher.isUssdOrMmiCode(trimmed)) return@withContext false
+        val norm = PhoneNumberMatcher.normalizeDigits(trimmed)
         if (norm.isEmpty()) {
             return@withContext _settings.value.blockUnknownPrivateNumbers
         }
         if (dao.isNumberBlocked(norm)) return@withContext true
-        val tail10 = norm.takeLast(10)
-        if (tail10.length >= 7) {
-            return@withContext dao.getBlockedNumbersSync().any {
-                it.normalizedNumber.takeLast(10) == tail10
-            }
+        return@withContext dao.getBlockedNumbersSync().any { blocked ->
+            PhoneNumberMatcher.areSameNumber(trimmed, blocked.rawNumber) ||
+                PhoneNumberMatcher.areSameNumber(norm, blocked.normalizedNumber)
         }
-        false
     }
 
     suspend fun saveContact(
@@ -412,8 +483,17 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
     }
 
     suspend fun unblockNumber(rawNumber: String) = withContext(Dispatchers.IO) {
-        val norm = normalizePhoneDigits(rawNumber)
-        dao.unblockNumber(norm)
+        val norm = PhoneNumberMatcher.normalizeDigits(rawNumber)
+        if (norm.isNotBlank()) {
+            dao.unblockNumber(norm)
+        }
+        // Also remove any format-equivalent blocked entry (e.g. +91 98765 43210 vs 9876543210)
+        dao.getBlockedNumbersSync()
+            .filter { blocked ->
+                PhoneNumberMatcher.areSameNumber(rawNumber, blocked.rawNumber) ||
+                    PhoneNumberMatcher.areSameNumber(norm, blocked.normalizedNumber)
+            }
+            .forEach { dao.unblockNumber(it.normalizedNumber) }
     }
 
     suspend fun recordCallLogEntry(
@@ -504,11 +584,11 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
                     val starIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.STARRED)
                     val seenInBatch = mutableSetOf<String>()
                     var count = 0
-                    while (cursor.moveToNext() && count < 500) {
+                    while (cursor.moveToNext() && count < 5000) {
                         val name = if (nameIdx >= 0) cursor.getString(nameIdx)?.trim().orEmpty() else ""
                         val num = if (numIdx >= 0) cursor.getString(numIdx)?.trim().orEmpty() else ""
                         val starred = if (starIdx >= 0) cursor.getInt(starIdx) == 1 else false
-                        val norm = normalizePhoneDigits(num)
+                        val norm = PhoneNumberMatcher.normalizeDigits(num)
                         if (name.isNotBlank() && norm.isNotBlank() && seenInBatch.add(norm)) {
                             val existing = existingByNorm[norm]
                             if (existing == null) {
@@ -592,6 +672,7 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
                     }
                 }
             }
+            repairCorruptedCallLogsIfNeeded()
         } catch (_: Exception) {
         } finally {
             _isSyncingDeviceData.value = false
@@ -613,7 +694,7 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
         }
 
         fun normalizePhoneDigits(phone: String): String {
-            return phone.filter { it.isDigit() }
+            return PhoneNumberMatcher.normalizeDigits(phone)
         }
 
         fun formatContactDisplayName(rawName: String, format: ContactNameFormat): String {

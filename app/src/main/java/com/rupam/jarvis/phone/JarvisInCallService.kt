@@ -272,7 +272,10 @@ class JarvisInCallService : InCallService() {
             val callId = "telecom_${System.identityHashCode(call)}"
             val state = extractCallState(call, call.details)
             val rawNumber = call.details?.handle?.schemeSpecificPart?.ifBlank { "Private Number" } ?: "Private Number"
-            val matchedSession = activeSession?.takeIf { it.callId == callId || it.phoneNumber == rawNumber }
+            val matchedSession = activeSession?.takeIf {
+                it.callId == callId ||
+                    com.rupam.jarvis.phone.data.PhoneNumberMatcher.areSameNumber(it.phoneNumber, rawNumber)
+            }
             val resolvedName = matchedSession?.callerName?.takeIf { it.isNotBlank() }
                 ?: call.details?.callerDisplayName?.takeIf { it.isNotBlank() }
                 ?: rawNumber
