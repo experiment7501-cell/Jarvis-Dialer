@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - '**'
+    tags-ignore:
+      - '**'
   pull_request:
     branches:
       - main
@@ -57,7 +59,7 @@ jobs:
             echo "ERROR: sdkmanager not found under $SDK_ROOT"
             exit 1
           fi
-          echo "Using initial sdkmanager: $SDKMANAGER"
+          echo "Using sdkmanager: $SDKMANAGER"
 
           run_sdkmanager_yes() {
             local rc=0
@@ -68,24 +70,25 @@ jobs:
             return "$rc"
           }
 
-          # Accept licenses before and after updating cmdline-tools so API 36.1 is recognized
-          run_sdkmanager_yes --licenses >/dev/null 2>&1 || true
-          run_sdkmanager_yes "cmdline-tools;latest" || true
-
-          UPDATED_SDKMANAGER="$(find_sdkmanager)"
-          if [ -n "$UPDATED_SDKMANAGER" ]; then
-            SDKMANAGER="$UPDATED_SDKMANAGER"
-          fi
-          echo "Using active sdkmanager: $SDKMANAGER"
-
+          # Accept SDK licenses without overwriting running cmdline-tools in-place
           run_sdkmanager_yes --licenses >/dev/null 2>&1 || true
 
           # Install required platform-tools, build-tools 36.0.0, Android 36, and Android 36.1
-          run_sdkmanager_yes \
+          if ! run_sdkmanager_yes \
             "platform-tools" \
             "build-tools;36.0.0" \
             "platforms;android-36" \
-            "platforms;android-36.1"
+            "platforms;android-36.1"; then
+            echo "Initial SDK install returned non-zero; refreshing package catalog and retrying..."
+            run_sdkmanager_yes "cmdline-tools;latest" || true
+            SDKMANAGER="$(find_sdkmanager)"
+            run_sdkmanager_yes --licenses >/dev/null 2>&1 || true
+            run_sdkmanager_yes \
+              "platform-tools" \
+              "build-tools;36.0.0" \
+              "platforms;android-36" \
+              "platforms;android-36.1"
+          fi
 
           # Re-accept any newly added package licenses for AGP auto-checks
           run_sdkmanager_yes --licenses >/dev/null 2>&1 || true
@@ -133,6 +136,20 @@ jobs:
             printf '%s' "${KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 -d > my-upload-key.jks
             RESOLVED_STORE_PASSWORD="${SECRET_STORE_PASSWORD:-android}"
             RESOLVED_KEY_PASSWORD="${SECRET_KEY_PASSWORD:-${RESOLVED_STORE_PASSWORD}}"
+
+            # Normalize custom secret keystore alias to 'upload' if needed
+            if ! keytool -list -keystore my-upload-key.jks -storepass "${RESOLVED_STORE_PASSWORD}" -alias upload >/dev/null 2>&1; then
+              EXISTING_ALIAS=$(keytool -list -keystore my-upload-key.jks -storepass "${RESOLVED_STORE_PASSWORD}" 2>/dev/null \
+                | awk -F',' '/PrivateKeyEntry/ {print $1; exit}' | xargs || true)
+              if [ -n "$EXISTING_ALIAS" ] && [ "$EXISTING_ALIAS" != "upload" ]; then
+                keytool -changealias \
+                  -keystore my-upload-key.jks \
+                  -storepass "${RESOLVED_STORE_PASSWORD}" \
+                  -alias "$EXISTING_ALIAS" \
+                  -destalias upload \
+                  -keypass "${RESOLVED_KEY_PASSWORD}"
+              fi
+            fi
             SIGNING_MODE="Repository Release Keystore"
           else
             rm -f my-upload-key.jks
@@ -252,6 +269,7 @@ jobs:
           COMMIT_MSG=$(git log -1 --pretty=%s 2>/dev/null | tr '|\r\n`' '-   ' || echo "Latest commit")
           SAFE_SIGNING_MODE="${SIGNING_MODE:-Unified Persistent Keystore}"
 
+          echo "APK_BYTES=$APK_BYTES" >> "$GITHUB_ENV"
           echo "APK_SIZE_MB=$APK_SIZE_MB" >> "$GITHUB_ENV"
           echo "APK_SHA256=$APK_SHA256" >> "$GITHUB_ENV"
           echo "SHORT_SHA=$SHORT_SHA" >> "$GITHUB_ENV"
@@ -270,6 +288,7 @@ jobs:
             "| **APK Size** | ${APK_SIZE_MB} |" \
             "| **Android Support** | Android 7.0+ (API 24 - 36) |" \
             "| **Build Commit** | \`${SHORT_SHA}\` — ${COMMIT_MSG} |" \
+            "| **Branch** | \`${GITHUB_REF_NAME}\` |" \
             "| **Built At** | ${BUILD_DATE} |" \
             "| **Signing** | ${SAFE_SIGNING_MODE} |" \
             "| **Cert SHA-256** | \`${CERT_SHA256}\` |" \
@@ -292,47 +311,49 @@ jobs:
           if-no-files-found: error
 
       - name: Publish Rolling Latest GitHub Release
-        if: >-
-          github.event_name == 'workflow_dispatch' ||
-          (github.event_name == 'push' &&
-            (github.ref_name == github.event.repository.default_branch ||
-             github.ref_name == 'main' ||
-             github.ref_name == 'master'))
+        if: github.event_name != 'pull_request'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 
-          # 1. Atomically create or update the 'latest' git tag via GitHub API (avoids shallow-clone git push errors)
+          # 1. Point the 'latest' git tag cleanly to GITHUB_SHA (handles annotated/stale tags safely)
           if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/latest" >/dev/null 2>&1; then
-            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" \
+            if ! gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" \
               -f sha="$GITHUB_SHA" \
-              -F force=true >/dev/null
+              -F force=true >/dev/null 2>&1; then
+              gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" >/dev/null 2>&1 || true
+              gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+                -f ref="refs/tags/latest" \
+                -f sha="$GITHUB_SHA" >/dev/null
+            fi
           else
             gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
               -f ref="refs/tags/latest" \
               -f sha="$GITHUB_SHA" >/dev/null
           fi
 
-          # 2. Remove any stale draft releases tied to tag 'latest' that could collide with creation/update
+          # 2. Remove any stale draft releases tied to tag 'latest' that could collide
           DRAFT_IDS=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
             --jq '.[] | select(.draft == true and .tag_name == "latest") | .id' || true)
           if [ -n "$DRAFT_IDS" ]; then
             while IFS= read -r draft_id; do
-              [ -n "$draft_id" ] && gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${draft_id}" || true
+              [ -n "$draft_id" ] && gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${draft_id}" >/dev/null || true
             done <<< "$DRAFT_IDS"
           fi
 
-          # 3. Create or update the published 'latest' release with the single clean APK
-          if gh release view latest --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            OLD_ASSETS=$(gh release view latest --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' || true)
-            if [ -n "$OLD_ASSETS" ]; then
-              while IFS= read -r asset; do
-                if [ -n "$asset" ] && [ "$asset" != "JARVIS-Phone-latest.apk" ]; then
-                  gh release delete-asset latest "$asset" --repo "${GITHUB_REPOSITORY}" --yes || true
-                fi
-              done <<< "$OLD_ASSETS"
+          # 3. Find existing published release with tag 'latest' (if any)
+          RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/latest" --jq '.id' 2>/dev/null || true)
+
+          if [ -n "$RELEASE_ID" ]; then
+            # Explicitly remove all old release assets before uploading the fresh APK
+            ASSET_IDS=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100" \
+              --jq '.[].id' || true)
+            if [ -n "$ASSET_IDS" ]; then
+              while IFS= read -r asset_id; do
+                [ -n "$asset_id" ] && gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" >/dev/null || true
+              done <<< "$ASSET_IDS"
             fi
 
             gh release upload latest dist/JARVIS-Phone-latest.apk \
@@ -341,35 +362,46 @@ jobs:
 
             gh release edit latest \
               --repo "${GITHUB_REPOSITORY}" \
-              --title "JARVIS Phone — Latest Release" \
+              --title "JARVIS Phone — Latest Release (${VERSION_NAME:-latest})" \
               --notes-file dist/RELEASE_NOTES.md \
               --draft=false \
               --prerelease=false \
               --latest
+
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+              -f target_commitish="$GITHUB_SHA" \
+              -f make_latest="true" >/dev/null || true
           else
             gh release create latest dist/JARVIS-Phone-latest.apk \
               --repo "${GITHUB_REPOSITORY}" \
               --target "$GITHUB_SHA" \
-              --title "JARVIS Phone — Latest Release" \
+              --title "JARVIS Phone — Latest Release (${VERSION_NAME:-latest})" \
               --notes-file dist/RELEASE_NOTES.md \
               --latest
+
+            RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/latest" --jq '.id')
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+              -f make_latest="true" >/dev/null || true
           fi
 
-          # 4. Confirm the APK asset is live on the 'latest' release (with short retry for API propagation)
-          PUBLISHED_ASSET=""
-          for attempt in 1 2 3; do
-            PUBLISHED_ASSET=$(gh release view latest --repo "${GITHUB_REPOSITORY}" \
-              --json assets --jq '.assets[] | select(.name == "JARVIS-Phone-latest.apk") | .name' || true)
-            if [ "$PUBLISHED_ASSET" = "JARVIS-Phone-latest.apk" ]; then
+          # 4. Verify /releases/latest points to tag 'latest' AND serves the exact newly uploaded APK size
+          VERIFIED="false"
+          for attempt in 1 2 3 4; do
+            LATEST_TAG=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name // ""' || true)
+            ASSET_SIZE=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" \
+              --jq '.assets[] | select(.name == "JARVIS-Phone-latest.apk") | .size // 0' || true)
+            if [ "$LATEST_TAG" = "latest" ] && [ "${ASSET_SIZE:-0}" = "${APK_BYTES}" ]; then
+              VERIFIED="true"
               break
             fi
             sleep 2
           done
-          if [ "$PUBLISHED_ASSET" != "JARVIS-Phone-latest.apk" ]; then
-            echo "ERROR: Release updated but JARVIS-Phone-latest.apk asset was not verified!"
+
+          if [ "$VERIFIED" != "true" ]; then
+            echo "ERROR: Latest release verification failed (expected tag=latest, size=${APK_BYTES}; got tag=${LATEST_TAG:-none}, size=${ASSET_SIZE:-0})"
             exit 1
           fi
-          echo "Published JARVIS-Phone-latest.apk to https://github.com/${GITHUB_REPOSITORY}/releases/latest"
+          echo "Verified live release at https://github.com/${GITHUB_REPOSITORY}/releases/latest (size=${APK_BYTES} bytes)"
 
       - name: Write Build Summary
         shell: bash
