@@ -2,9 +2,12 @@ name: Build & Publish Latest JARVIS Phone APK
 
 on:
   push:
-    branches: [ main, master ]
+    branches:
+      - '**'
   pull_request:
-    branches: [ main, master ]
+    branches:
+      - main
+      - master
   workflow_dispatch:
 
 permissions:
@@ -12,16 +15,19 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-and-release-apk:
     name: Build, Test & Publish Release APK
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -29,106 +35,228 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Configure Android SDK (API 36 / 36.1)
+      - name: Configure Android SDK (API 36 & 36.1)
         shell: bash
         run: |
-          set +o pipefail
+          set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          mkdir -p "$SDK_ROOT"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
 
-          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "$SDKMANAGER" ]; then
-            SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)
-          fi
+          find_sdkmanager() {
+            if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+              echo "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            else
+              find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f -perm /111 2>/dev/null | sort -r | head -n 1 || true
+            fi
+          }
 
+          SDKMANAGER="$(find_sdkmanager)"
           if [ -z "$SDKMANAGER" ]; then
             echo "ERROR: sdkmanager not found under $SDK_ROOT"
             exit 1
           fi
+          echo "Using initial sdkmanager: $SDKMANAGER"
 
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+          run_sdkmanager_yes() {
+            local rc=0
+            set +o pipefail
+            yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "$@"
+            rc=${PIPESTATUS[1]}
+            set -o pipefail
+            return "$rc"
+          }
+
+          # Accept licenses before and after updating cmdline-tools so API 36.1 is recognized
+          run_sdkmanager_yes --licenses >/dev/null 2>&1 || true
+          run_sdkmanager_yes "cmdline-tools;latest" || true
+
+          UPDATED_SDKMANAGER="$(find_sdkmanager)"
+          if [ -n "$UPDATED_SDKMANAGER" ]; then
+            SDKMANAGER="$UPDATED_SDKMANAGER"
+          fi
+          echo "Using active sdkmanager: $SDKMANAGER"
+
+          run_sdkmanager_yes --licenses >/dev/null 2>&1 || true
+
+          # Install required platform-tools, build-tools 36.0.0, Android 36, and Android 36.1
+          run_sdkmanager_yes \
             "platform-tools" \
             "build-tools;36.0.0" \
             "platforms;android-36" \
-            "platforms;android-36.1" || \
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
-            "platform-tools" \
-            "build-tools;36.0.0" \
-            "platforms;android-36"
+            "platforms;android-36.1"
+
+          # Re-accept any newly added package licenses for AGP auto-checks
+          run_sdkmanager_yes --licenses >/dev/null 2>&1 || true
+
+          if [ ! -f "$SDK_ROOT/platforms/android-36.1/android.jar" ]; then
+            echo "ERROR: Required Android SDK Platform 36.1 (android-36.1) failed to install."
+            ls -la "$SDK_ROOT/platforms" || true
+            exit 1
+          fi
+
+          echo "Verified Android SDK platforms:"
+          ls -la "$SDK_ROOT/platforms"
 
       - name: Setup Gradle 9.3.1 & Cache
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.3.1'
+          cache-cleanup: on-success
 
-      - name: Resolve Signing Keystores
+      - name: Resolve & Verify Signing Keystores
         shell: bash
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ ! -f "debug.keystore" ]; then
-            if [ -f "debug.keystore.base64" ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
-            else
-              keytool -genkeypair -v -keystore debug.keystore \
-                -storepass android -alias androiddebugkey \
-                -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
-            fi
+          set -euo pipefail
+
+          # 1. Ensure valid debug.keystore exists (used by debugConfig and unified fallback signing)
+          if [ ! -s "debug.keystore" ] && [ -s "debug.keystore.base64" ]; then
+            tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
           fi
 
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
-            echo "SIGNING_MODE=Repository Release Keystore" >> "$GITHUB_ENV"
-          elif [ ! -f "my-upload-key.jks" ]; then
-            # Import the persistent certificate from debug.keystore so all GitHub releases
+          if [ ! -s "debug.keystore" ] || ! keytool -list -keystore debug.keystore -storepass android >/dev/null 2>&1; then
+            echo "Generating fresh fallback debug.keystore..."
+            rm -f debug.keystore
+            keytool -genkeypair -v -keystore debug.keystore \
+              -storepass android -alias androiddebugkey \
+              -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+          # 2. Resolve release upload keystore (my-upload-key.jks with alias 'upload')
+          if [ -n "${KEYSTORE_BASE64}" ]; then
+            printf '%s' "${KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 -d > my-upload-key.jks
+            RESOLVED_STORE_PASSWORD="${SECRET_STORE_PASSWORD:-android}"
+            RESOLVED_KEY_PASSWORD="${SECRET_KEY_PASSWORD:-${RESOLVED_STORE_PASSWORD}}"
+            SIGNING_MODE="Repository Release Keystore"
+          else
+            rm -f my-upload-key.jks
+            SRC_ALIAS=$(keytool -list -keystore debug.keystore -storepass android 2>/dev/null \
+              | awk -F',' '/PrivateKeyEntry/ {print $1; exit}' | xargs || true)
+            SRC_ALIAS="${SRC_ALIAS:-androiddebugkey}"
+
+            # Import the persistent certificate from debug.keystore so GitHub releases
             # and AI Studio builds share the exact same signing key for seamless updates
-            keytool -importkeystore -noprompt \
+            if keytool -importkeystore -noprompt \
               -srckeystore debug.keystore \
               -srcstorepass android \
               -srckeypass android \
-              -srcalias androiddebugkey \
+              -srcalias "$SRC_ALIAS" \
               -destkeystore my-upload-key.jks \
               -deststorepass android \
               -destkeypass android \
-              -destalias upload
-            echo "SIGNING_MODE=Unified Persistent Keystore" >> "$GITHUB_ENV"
+              -destalias upload; then
+              SIGNING_MODE="Unified Persistent Keystore"
+            else
+              echo "WARNING: Keystore import failed; generating standalone fallback upload keystore."
+              rm -f my-upload-key.jks
+              keytool -genkeypair -v -keystore my-upload-key.jks \
+                -storepass android -alias upload \
+                -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=JARVIS Phone Release,O=JARVIS,C=US"
+              SIGNING_MODE="Fallback Generated Keystore"
+            fi
+            RESOLVED_STORE_PASSWORD="android"
+            RESOLVED_KEY_PASSWORD="android"
           fi
 
+          # 3. Verify my-upload-key.jks and alias 'upload' before invoking Gradle
+          keytool -list -keystore my-upload-key.jks \
+            -storepass "${RESOLVED_STORE_PASSWORD}" \
+            -alias upload >/dev/null
+
+          if [ "${RESOLVED_STORE_PASSWORD}" != "android" ]; then
+            echo "::add-mask::${RESOLVED_STORE_PASSWORD}"
+          fi
+          if [ "${RESOLVED_KEY_PASSWORD}" != "android" ]; then
+            echo "::add-mask::${RESOLVED_KEY_PASSWORD}"
+          fi
+
+          echo "SIGNING_MODE=${SIGNING_MODE}" >> "$GITHUB_ENV"
+          echo "RESOLVED_STORE_PASSWORD=${RESOLVED_STORE_PASSWORD}" >> "$GITHUB_ENV"
+          echo "RESOLVED_KEY_PASSWORD=${RESOLVED_KEY_PASSWORD}" >> "$GITHUB_ENV"
+          echo "Resolved release signing mode: ${SIGNING_MODE}"
+
       - name: Run Unit Tests
-        run: gradle :app:testDebugUnitTest --tests com.example.ExampleUnitTest
+        env:
+          STORE_PASSWORD: ${{ env.RESOLVED_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ env.RESOLVED_KEY_PASSWORD }}
+        run: |
+          gradle :app:testDebugUnitTest --tests com.example.ExampleUnitTest \
+            --no-daemon \
+            --no-configuration-cache \
+            -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.workers.max=2
 
       - name: Assemble Ready-to-Install Release APK
         env:
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || 'android' }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'android' }}
-        run: gradle :app:assembleRelease --stacktrace
+          STORE_PASSWORD: ${{ env.RESOLVED_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ env.RESOLVED_KEY_PASSWORD }}
+        run: |
+          gradle :app:assembleRelease \
+            --no-daemon \
+            --no-configuration-cache \
+            --stacktrace \
+            -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.workers.max=2
 
-      - name: Package Single Release APK & Metadata
+      - name: Verify, Package Release APK & Generate Metadata
         shell: bash
         run: |
           set -euo pipefail
-          APK_SOURCE=$(find app/build/outputs/apk/release -maxdepth 1 -name "*.apk" -type f | head -n 1)
+          APK_SOURCE=""
+          if [ -s "app/build/outputs/apk/release/app-release.apk" ]; then
+            APK_SOURCE="app/build/outputs/apk/release/app-release.apk"
+          else
+            APK_SOURCE=$(find app/build/outputs/apk/release -maxdepth 1 -name "*.apk" ! -name "*-unsigned.apk" -type f | head -n 1 || true)
+          fi
+
           if [ -z "$APK_SOURCE" ] || [ ! -s "$APK_SOURCE" ]; then
-            echo "ERROR: Release APK not found in app/build/outputs/apk/release"
+            echo "ERROR: Signed Release APK not found in app/build/outputs/apk/release"
+            ls -la app/build/outputs/apk/release || true
             exit 1
           fi
 
           mkdir -p dist
           cp "$APK_SOURCE" dist/JARVIS-Phone-latest.apk
 
+          # Verify APK signature with apksigner so broken/unsigned APKs are never published
+          APKSIGNER="${ANDROID_SDK_ROOT}/build-tools/36.0.0/apksigner"
+          if [ ! -x "$APKSIGNER" ]; then
+            APKSIGNER=$(find "${ANDROID_SDK_ROOT}/build-tools" -name apksigner -type f -perm /111 2>/dev/null | sort -r | head -n 1 || true)
+          fi
+          CERT_SHA256="Verified"
+          if [ -n "$APKSIGNER" ]; then
+            SIGNER_OUT=$("$APKSIGNER" verify --print-certs dist/JARVIS-Phone-latest.apk)
+            echo "$SIGNER_OUT"
+            CERT_SHA256=$(printf '%s\n' "$SIGNER_OUT" | awk '/SHA-256 digest:/ {print $NF; exit}' || echo "Verified")
+          fi
+
+          VERSION_NAME="latest"
+          VERSION_CODE="auto"
+          if [ -f "app/build/outputs/apk/release/output-metadata.json" ] && command -v jq >/dev/null 2>&1; then
+            VERSION_NAME=$(jq -r '.elements[0].versionName // "latest"' app/build/outputs/apk/release/output-metadata.json)
+            VERSION_CODE=$(jq -r '.elements[0].versionCode // "auto"' app/build/outputs/apk/release/output-metadata.json)
+          fi
+
           APK_BYTES=$(stat -c%s dist/JARVIS-Phone-latest.apk)
           APK_SIZE_MB=$(awk "BEGIN {printf \"%.2f MB\", $APK_BYTES / 1048576}")
           APK_SHA256=$(sha256sum dist/JARVIS-Phone-latest.apk | awk '{print $1}')
           SHORT_SHA="${GITHUB_SHA::7}"
           BUILD_DATE=$(date -u +"%Y-%m-%d %H:%M UTC")
-          COMMIT_MSG=$(git log -1 --pretty=%s | tr '|' '-')
+          COMMIT_MSG=$(git log -1 --pretty=%s 2>/dev/null | tr '|\r\n`' '-   ' || echo "Latest commit")
+          SAFE_SIGNING_MODE="${SIGNING_MODE:-Unified Persistent Keystore}"
 
           echo "APK_SIZE_MB=$APK_SIZE_MB" >> "$GITHUB_ENV"
           echo "APK_SHA256=$APK_SHA256" >> "$GITHUB_ENV"
           echo "SHORT_SHA=$SHORT_SHA" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
 
           printf '%s\n' \
             "## JARVIS Phone — Latest Release" \
@@ -138,12 +266,14 @@ jobs:
             "| Field | Value |" \
             "| --- | --- |" \
             "| **Package ID** | \`com.rupam.jarvis.phone\` |" \
+            "| **Version** | \`${VERSION_NAME}\` (code \`${VERSION_CODE}\`) |" \
             "| **APK Size** | ${APK_SIZE_MB} |" \
             "| **Android Support** | Android 7.0+ (API 24 - 36) |" \
             "| **Build Commit** | \`${SHORT_SHA}\` — ${COMMIT_MSG} |" \
             "| **Built At** | ${BUILD_DATE} |" \
-            "| **Signing** | ${SIGNING_MODE} |" \
-            "| **SHA-256** | \`${APK_SHA256}\` |" \
+            "| **Signing** | ${SAFE_SIGNING_MODE} |" \
+            "| **Cert SHA-256** | \`${CERT_SHA256}\` |" \
+            "| **APK SHA-256** | \`${APK_SHA256}\` |" \
             "" \
             "### Quick Installation on Android" \
             "1. Tap **\`JARVIS-Phone-latest.apk\`** below to download directly to your phone." \
@@ -151,37 +281,95 @@ jobs:
             "3. Launch **JARVIS Phone** and set it as your **Default Phone App** when prompted." \
             > dist/RELEASE_NOTES.md
 
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JARVIS-Phone-latest-apk
+          path: |
+            dist/JARVIS-Phone-latest.apk
+            dist/RELEASE_NOTES.md
+          retention-days: 30
+          if-no-files-found: error
+
       - name: Publish Rolling Latest GitHub Release
-        if: github.event_name != 'pull_request'
+        if: >-
+          github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'push' &&
+            (github.ref_name == github.event.repository.default_branch ||
+             github.ref_name == 'main' ||
+             github.ref_name == 'master'))
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if gh release view latest >/dev/null 2>&1; then
-            git tag -f latest "$GITHUB_SHA"
-            git push -f origin refs/tags/latest
 
-            # Keep only the single clean JARVIS-Phone-latest.apk asset
-            OLD_ASSETS=$(gh release view latest --json assets --jq '.assets[].name' || true)
-            for asset in $OLD_ASSETS; do
-              if [ "$asset" != "JARVIS-Phone-latest.apk" ]; then
-                gh release delete-asset latest "$asset" --yes || true
-              fi
-            done
+          # 1. Atomically create or update the 'latest' git tag via GitHub API (avoids shallow-clone git push errors)
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/latest" >/dev/null 2>&1; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" \
+              -f sha="$GITHUB_SHA" \
+              -F force=true >/dev/null
+          else
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f ref="refs/tags/latest" \
+              -f sha="$GITHUB_SHA" >/dev/null
+          fi
 
-            gh release upload latest dist/JARVIS-Phone-latest.apk --clobber
+          # 2. Remove any stale draft releases tied to tag 'latest' that could collide with creation/update
+          DRAFT_IDS=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '.[] | select(.draft == true and .tag_name == "latest") | .id' || true)
+          if [ -n "$DRAFT_IDS" ]; then
+            while IFS= read -r draft_id; do
+              [ -n "$draft_id" ] && gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${draft_id}" || true
+            done <<< "$DRAFT_IDS"
+          fi
+
+          # 3. Create or update the published 'latest' release with the single clean APK
+          if gh release view latest --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            OLD_ASSETS=$(gh release view latest --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' || true)
+            if [ -n "$OLD_ASSETS" ]; then
+              while IFS= read -r asset; do
+                if [ -n "$asset" ] && [ "$asset" != "JARVIS-Phone-latest.apk" ]; then
+                  gh release delete-asset latest "$asset" --repo "${GITHUB_REPOSITORY}" --yes || true
+                fi
+              done <<< "$OLD_ASSETS"
+            fi
+
+            gh release upload latest dist/JARVIS-Phone-latest.apk \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber
+
             gh release edit latest \
+              --repo "${GITHUB_REPOSITORY}" \
               --title "JARVIS Phone — Latest Release" \
               --notes-file dist/RELEASE_NOTES.md \
+              --draft=false \
+              --prerelease=false \
               --latest
           else
             gh release create latest dist/JARVIS-Phone-latest.apk \
+              --repo "${GITHUB_REPOSITORY}" \
               --target "$GITHUB_SHA" \
               --title "JARVIS Phone — Latest Release" \
               --notes-file dist/RELEASE_NOTES.md \
               --latest
           fi
+
+          # 4. Confirm the APK asset is live on the 'latest' release (with short retry for API propagation)
+          PUBLISHED_ASSET=""
+          for attempt in 1 2 3; do
+            PUBLISHED_ASSET=$(gh release view latest --repo "${GITHUB_REPOSITORY}" \
+              --json assets --jq '.assets[] | select(.name == "JARVIS-Phone-latest.apk") | .name' || true)
+            if [ "$PUBLISHED_ASSET" = "JARVIS-Phone-latest.apk" ]; then
+              break
+            fi
+            sleep 2
+          done
+          if [ "$PUBLISHED_ASSET" != "JARVIS-Phone-latest.apk" ]; then
+            echo "ERROR: Release updated but JARVIS-Phone-latest.apk asset was not verified!"
+            exit 1
+          fi
+          echo "Published JARVIS-Phone-latest.apk to https://github.com/${GITHUB_REPOSITORY}/releases/latest"
 
       - name: Write Build Summary
         shell: bash
@@ -195,6 +383,7 @@ jobs:
             else
               echo "- **Pull Request Check**: Unit tests and Release APK compilation passed."
             fi
-            echo "- **APK Size**: ${APK_SIZE_MB}"
-            echo "- **SHA-256**: \`${APK_SHA256}\`"
+            echo "- **Version**: \`${VERSION_NAME:-latest}\` (code \`${VERSION_CODE:-auto}\`)"
+            echo "- **APK Size**: ${APK_SIZE_MB:-unknown}"
+            echo "- **APK SHA-256**: \`${APK_SHA256:-unknown}\`"
           } >> "$GITHUB_STEP_SUMMARY"

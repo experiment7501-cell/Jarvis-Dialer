@@ -26,7 +26,7 @@ Every update pushed to this repository automatically builds, runs unit tests, an
 2. Open `JARVIS-Phone-latest.apk` and grant browser install permission if prompted.
 3. Launch **JARVIS Phone**, set it as your **Default Phone App**, and tap **Sync Device Contacts / Call Log** to import your existing directory.
 
-> **Upgrading smoothly:** If you fork or host this repository yourself, configure optional permanent signing secrets (`KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD`) under **Settings → Secrets and variables → Actions** so future APK updates install cleanly over older versions without uninstalling.
+> **Upgrading smoothly:** Every push to your default branch (or manual **Run workflow** in the Actions tab) automatically builds, signs, and publishes `JARVIS-Phone-latest.apk` to **Releases → Latest** and as a 30-day workflow artifact. If publishing to Releases is ever blocked on a new repository, enable **Settings → Actions → General → Workflow permissions → Read and write permissions**. You can also configure optional permanent signing secrets (`KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD`) under **Settings → Secrets and variables → Actions**.
 
 ---
 

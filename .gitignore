@@ -10,8 +10,12 @@
 /.idea/assetWizardSettings.xml
 .DS_Store
 /build
+build/
+**/build/
 /captures
 /dist
+/.build-outputs
+/.aistudio
 .externalNativeBuild
 .cxx
 local.properties
