@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">JARVIS Phone</string>
+    <string name="tab_favorites">Favorites</string>
+    <string name="tab_recents">Recents</string>
+    <string name="tab_contacts">Contacts</string>
+    <string name="tab_recordings">Recordings</string>
+    <string name="settings_title">JARVIS Phone Settings</string>
+    <string name="dialpad_content_desc">Open T9 Smart Dialpad</string>
+    <string name="incall_let_jarvis_answer">Let JARVIS Answer</string>
+    <string name="incall_handover_to_jarvis">Handover to JARVIS</string>
+    <string name="incall_takeover_banner">Tap to Take Over Call</string>
+    <string name="emergency_bypass_active">Emergency Call — JARVIS Automation Bypassed</string>
+    <string name="bridge_connected">JARVIS AI Bridge Connected</string>
+    <string name="bridge_standby">Standalone Mode (Bridge Standby)</string>
+</resources>

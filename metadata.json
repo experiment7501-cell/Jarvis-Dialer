@@ -1,0 +1,6 @@
+{
+  "name": "JARVIS Phone",
+  "description": "Standalone Android Default Dialer, Call Screening, Motorola-friendly Call Recorder Engine, and Two-Way AIDL Inter-App Bridge for JARVIS AI Assistant in the Warm Cotton & Sculpted 3D Clay theme.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
