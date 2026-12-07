@@ -95,6 +95,7 @@ import com.example.ui.theme.PlusJakartaSansFamily
 import com.rupam.jarvis.phone.CallPlacementResult
 import com.rupam.jarvis.phone.DeviceTelephonyController
 import com.rupam.jarvis.phone.JarvisBridgeService
+import com.rupam.jarvis.phone.JarvisInCallService
 import com.rupam.jarvis.phone.TelecomCallCoordinator
 import com.rupam.jarvis.phone.data.ContactEntity
 import com.rupam.jarvis.phone.data.PhoneDataRepository
@@ -190,6 +191,7 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
         hasCallLogPermission = repo.hasCallLogPermission()
         DeviceTelephonyController.refresh(context)
         repo.registerSystemObserversIfPermitted()
+        JarvisInCallService.clearNotificationIfIdle(context)
     }
 
     DisposableEffect(lifecycleOwner) {

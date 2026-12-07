@@ -1,6 +1,10 @@
 package com.example
 
+import android.telecom.Call
+import com.rupam.jarvis.phone.CallNotificationDecisionEngine
+import com.rupam.jarvis.phone.CallNotificationDirective
 import com.rupam.jarvis.phone.CallRecorderEngine
+import com.rupam.jarvis.phone.CallSnapshot
 import com.rupam.jarvis.phone.TelecomCallCoordinator
 import com.rupam.jarvis.phone.data.CallLogEntity
 import com.rupam.jarvis.phone.data.ContactEntity
@@ -161,5 +165,59 @@ class ExampleUnitTest {
         } finally {
             tempFile.delete()
         }
+    }
+
+    @Test
+    fun callNotificationDecisionEngine_transitionsCleanlyAndDismissesOnDisconnect() {
+        // 1. Ringing incoming call -> ShowIncoming
+        val ringing = CallSnapshot(
+            callId = "telecom_101",
+            state = Call.STATE_RINGING,
+            phoneNumber = "+919830162045",
+            displayName = "Sandhya Haldar"
+        )
+        val incomingDirective = CallNotificationDecisionEngine.resolveDirective(listOf(ringing))
+        assertTrue(incomingDirective is CallNotificationDirective.ShowIncoming)
+        assertEquals("Sandhya Haldar", (incomingDirective as CallNotificationDirective.ShowIncoming).displayName)
+
+        // 2. Answered active call -> ShowOngoing (with live chronometer and JARVIS AI status)
+        val activeAi = ringing.copy(
+            state = Call.STATE_ACTIVE,
+            connectedAtMs = 1_700_000_000_000L,
+            isAiHandled = true
+        )
+        val ongoingDirective = CallNotificationDecisionEngine.resolveDirective(listOf(activeAi))
+        assertTrue(ongoingDirective is CallNotificationDirective.ShowOngoing)
+        val ongoing = ongoingDirective as CallNotificationDirective.ShowOngoing
+        assertTrue(ongoing.isCallActive)
+        assertEquals("JARVIS AI Speaking • Speakerphone", ongoing.statusSubtitle)
+
+        // 3. Disconnecting or Disconnected call -> Dismiss immediately (never re-posts sticky notification)
+        val disconnecting = activeAi.copy(state = Call.STATE_DISCONNECTING)
+        val disconnected = activeAi.copy(state = Call.STATE_DISCONNECTED)
+        assertEquals(
+            CallNotificationDirective.Dismiss,
+            CallNotificationDecisionEngine.resolveDirective(listOf(disconnecting))
+        )
+        assertEquals(
+            CallNotificationDirective.Dismiss,
+            CallNotificationDecisionEngine.resolveDirective(listOf(disconnected))
+        )
+        assertEquals(
+            CallNotificationDirective.Dismiss,
+            CallNotificationDecisionEngine.resolveDirective(emptyList())
+        )
+
+        // 4. Multi-call: primary call disconnects while second call is still active -> keeps Ongoing for second call
+        val secondCall = CallSnapshot(
+            callId = "telecom_202",
+            state = Call.STATE_ACTIVE,
+            phoneNumber = "+919876543210",
+            displayName = "Arjun Mehta",
+            connectedAtMs = 1_700_000_010_000L
+        )
+        val multiCallDirective = CallNotificationDecisionEngine.resolveDirective(listOf(disconnected, secondCall))
+        assertTrue(multiCallDirective is CallNotificationDirective.ShowOngoing)
+        assertEquals("Arjun Mehta", (multiCallDirective as CallNotificationDirective.ShowOngoing).displayName)
     }
 }
