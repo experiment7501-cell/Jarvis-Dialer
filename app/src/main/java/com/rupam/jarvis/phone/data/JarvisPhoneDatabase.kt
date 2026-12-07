@@ -122,6 +122,9 @@ interface JarvisPhoneDao {
     @Query("DELETE FROM call_logs WHERE id = :id")
     suspend fun deleteCallLogById(id: Long)
 
+    @Query("DELETE FROM call_logs")
+    suspend fun clearAllCallLogs()
+
     // Blocked Numbers
     @Query("SELECT * FROM blocked_numbers ORDER BY blockedAt DESC")
     fun observeBlockedNumbers(): Flow<List<BlockedNumberEntity>>

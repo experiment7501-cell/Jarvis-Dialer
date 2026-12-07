@@ -39,22 +39,30 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Contacts
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Dialpad
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Hub
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -74,9 +82,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.ui.theme.JarvisAmber
 import com.example.ui.theme.JarvisAmberDark
-import com.example.ui.theme.JarvisAmberSoft
 import com.example.ui.theme.JarvisEmerald
 import com.example.ui.theme.JarvisEmeraldDark
 import com.example.ui.theme.JarvisEmeraldSoft
@@ -125,7 +131,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        JarvisBridgeService.connectLoopbackBridgeTestClient(applicationContext)
+        // Broadcast discovery beacon so the external Rupam-Khan JARVIS AI Assistant app can auto-bind
+        JarvisBridgeService.broadcastDiscoveryPing(applicationContext)
 
         val initialDialNumber = intent?.data?.schemeSpecificPart
 
@@ -158,6 +165,7 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
     var globalSearchQuery by remember { mutableStateOf("") }
     var showSettingsScreen by remember { mutableStateOf(false) }
     var showSetupRoleSheet by remember { mutableStateOf(false) }
+    var showClearHistoryConfirmDialog by remember { mutableStateOf(false) }
     var showT9Dialpad by remember { mutableStateOf(!initialDialNumber.isNullOrBlank()) }
     var dialpadQuery by remember { mutableStateOf(initialDialNumber.orEmpty()) }
     var selectedRecordingIdForVault by remember { mutableStateOf<Long?>(null) }
@@ -288,13 +296,15 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    // Unified Flagship Google Dialer Sculpted Search Bar
+                    // Unified Flagship Google Dialer Sculpted Search Bar with 3-Dot Overflow Menu
                     UnifiedDialerSearchBar(
                         query = globalSearchQuery,
                         onQueryChange = { globalSearchQuery = it },
                         isBridgeConnected = bridgeConnected,
                         needsRoleSetup = !isDefaultDialer,
                         onOpenRoleSetup = { showSetupRoleSheet = true },
+                        onOpenCallHistory = { currentTab = JarvisBottomTab.RECENTS },
+                        onRequestClearCallHistory = { showClearHistoryConfirmDialog = true },
                         onOpenSettings = { showSettingsScreen = true }
                     )
 
@@ -362,6 +372,9 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
                                 JarvisBottomTab.FAVORITES -> {
                                     FavoritesTabScreen(
                                         favorites = favorites,
+                                        callLogs = callLogs,
+                                        contacts = contacts,
+                                        settings = settings,
                                         onPlaceCall = { number, sim ->
                                             TelecomCallCoordinator.placeOutgoingCall(context, number, sim)
                                         },
@@ -370,6 +383,9 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
                                         },
                                         onToggleFavorite = { contact ->
                                             scope.launch { repo.toggleFavorite(contact) }
+                                        },
+                                        onAddFavoriteClick = {
+                                            currentTab = JarvisBottomTab.CONTACTS
                                         }
                                     )
                                 }
@@ -379,6 +395,7 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
                                         callLogs = callLogs,
                                         contacts = contacts,
                                         blockedNumbers = blockedNumbers,
+                                        settings = settings,
                                         onPlaceCall = { number, sim ->
                                             TelecomCallCoordinator.placeOutgoingCall(context, number, sim)
                                         },
@@ -393,6 +410,13 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
                                             scope.launch {
                                                 if (shouldBlock) repo.blockNumber(number) else repo.unblockNumber(number)
                                             }
+                                        },
+                                        onEditNumberBeforeCall = { numberToEdit ->
+                                            dialpadQuery = numberToEdit
+                                            showT9Dialpad = true
+                                        },
+                                        onDeleteCallLog = { logId ->
+                                            scope.launch { repo.deleteCallLogEntry(logId) }
                                         }
                                     )
                                 }
@@ -400,6 +424,7 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
                                 JarvisBottomTab.CONTACTS -> {
                                     ContactsTabScreen(
                                         contacts = contacts,
+                                        settings = settings,
                                         onPlaceCall = { number, sim ->
                                             TelecomCallCoordinator.placeOutgoingCall(context, number, sim)
                                         },
@@ -468,6 +493,47 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
         }
     }
 
+    // Clear Call History Confirmation Dialog (from Google Phone 3-dot menu)
+    if (showClearHistoryConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearHistoryConfirmDialog = false },
+            containerColor = SculptedClaySurface,
+            title = {
+                Text(
+                    text = "Clear call history?",
+                    fontFamily = PlusJakartaSansFamily,
+                    fontWeight = FontWeight.Bold,
+                    color = WarmSlateCharcoal
+                )
+            },
+            text = {
+                Text(
+                    text = "This will delete all call history entries from your Recents tab. Saved audio recordings in your Vault are preserved.",
+                    fontFamily = PlusJakartaSansFamily,
+                    fontSize = 13.5.sp,
+                    color = WarmUmberSecondary
+                )
+            },
+            confirmButton = {
+                TactileClayPillButton(
+                    text = "Clear History",
+                    icon = Icons.Rounded.DeleteOutline,
+                    containerColor = JarvisTerracotta,
+                    contentColor = SculptedClayHighlight,
+                    onClick = {
+                        showClearHistoryConfirmDialog = false
+                        scope.launch { repo.clearAllCallHistory() }
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearHistoryConfirmDialog = false }) {
+                    Text("Cancel", color = WarmUmberSecondary)
+                }
+            }
+        )
+    }
+
     // Contact Detail Profile Bottom Sheet
     val activeProfile = selectedProfileContact
     if (activeProfile != null) {
@@ -524,7 +590,7 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
         )
     }
 
-    // Clean First-Launch Default Phone Setup Modal Sheet (triggered via subtle shield icon)
+    // First-Launch Default Phone Setup Modal Sheet
     if (showSetupRoleSheet) {
         val setupSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
@@ -586,7 +652,8 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
 
 /**
  * Unified Google Dialer Sculpted Search Bar:
- * Single calm ceramic search bar with Bridge status indicator dot, optional setup shield, and Settings gear.
+ * Single calm ceramic search bar with Bridge status indicator dot, optional setup shield,
+ * direct Settings gear, and Google Phone's 3-Dot Overflow Menu.
  */
 @Composable
 private fun UnifiedDialerSearchBar(
@@ -595,8 +662,12 @@ private fun UnifiedDialerSearchBar(
     isBridgeConnected: Boolean,
     needsRoleSetup: Boolean,
     onOpenRoleSetup: () -> Unit,
+    onOpenCallHistory: () -> Unit,
+    onRequestClearCallHistory: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
+    var showOverflowMenu by remember { mutableStateOf(false) }
+
     SculptedClayCard(
         modifier = Modifier
             .fillMaxWidth()
@@ -611,7 +682,7 @@ private fun UnifiedDialerSearchBar(
                 .fillMaxWidth()
                 .height(42.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Icon(
                 imageVector = Icons.Rounded.Search,
@@ -636,7 +707,7 @@ private fun UnifiedDialerSearchBar(
                 decorationBox = { inner ->
                     if (query.isEmpty()) {
                         Text(
-                            text = "Search JARVIS Phone",
+                            text = "Search contacts & places",
                             fontFamily = PlusJakartaSansFamily,
                             fontSize = 14.5.sp,
                             color = WarmTaupeMuted
@@ -672,14 +743,14 @@ private fun UnifiedDialerSearchBar(
                     IconButton(
                         onClick = onOpenRoleSetup,
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(34.dp)
                             .testTag("open_role_setup_button")
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Shield,
                             contentDescription = "Set Default Phone App",
                             tint = JarvisAmberDark,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(19.dp)
                         )
                     }
                 }
@@ -687,15 +758,144 @@ private fun UnifiedDialerSearchBar(
                 IconButton(
                     onClick = onOpenSettings,
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(34.dp)
                         .testTag("open_settings_button")
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Settings,
                         contentDescription = "Open Settings",
                         tint = WarmSlateCharcoal,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(19.dp)
                     )
+                }
+
+                // Google Phone 3-Dot Overflow Menu
+                Box {
+                    IconButton(
+                        onClick = { showOverflowMenu = true },
+                        modifier = Modifier
+                            .size(34.dp)
+                            .testTag("search_bar_overflow_menu_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.MoreVert,
+                            contentDescription = "More options",
+                            tint = WarmSlateCharcoal,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    DropdownMenu(
+                        expanded = showOverflowMenu,
+                        onDismissRequest = { showOverflowMenu = false },
+                        containerColor = SculptedClaySurface
+                    ) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "Call history",
+                                    fontFamily = PlusJakartaSansFamily,
+                                    fontWeight = FontWeight.Medium,
+                                    color = WarmSlateCharcoal
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.History,
+                                    contentDescription = "Call history",
+                                    tint = WarmUmberSecondary
+                                )
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                onOpenCallHistory()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "Clear call history",
+                                    fontFamily = PlusJakartaSansFamily,
+                                    fontWeight = FontWeight.Medium,
+                                    color = JarvisTerracottaDark
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = "Clear call history",
+                                    tint = JarvisTerracottaDark
+                                )
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                onRequestClearCallHistory()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "JARVIS AI Bridge",
+                                    fontFamily = PlusJakartaSansFamily,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = JarvisEmeraldDark
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    contentDescription = "JARVIS AI Bridge",
+                                    tint = JarvisEmerald
+                                )
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                onOpenSettings()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "Settings",
+                                    fontFamily = PlusJakartaSansFamily,
+                                    fontWeight = FontWeight.Medium,
+                                    color = WarmSlateCharcoal
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Settings,
+                                    contentDescription = "Settings",
+                                    tint = WarmUmberSecondary
+                                )
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                onOpenSettings()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "Help & diagnostics",
+                                    fontFamily = PlusJakartaSansFamily,
+                                    fontWeight = FontWeight.Medium,
+                                    color = WarmSlateCharcoal
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Hub,
+                                    contentDescription = "Help & diagnostics",
+                                    tint = WarmUmberSecondary
+                                )
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                onOpenSettings()
+                            }
+                        )
+                    }
                 }
             }
         }

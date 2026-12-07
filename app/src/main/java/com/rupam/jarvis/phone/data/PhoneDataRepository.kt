@@ -22,14 +22,73 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
+enum class ContactSortOrder(val label: String) {
+    FIRST_NAME("First name"),
+    LAST_NAME("Last name")
+}
+
+enum class ContactNameFormat(val label: String) {
+    FIRST_NAME_FIRST("First name first"),
+    LAST_NAME_FIRST("Last name first")
+}
+
+enum class CallerIdAnnouncementMode(val label: String) {
+    ALWAYS("Always"),
+    HEADSET_ONLY("Only when using a headset"),
+    NEVER("Never")
+}
+
+enum class TtyAccessibilityMode(val label: String) {
+    TTY_OFF("TTY Off"),
+    TTY_FULL("TTY Full"),
+    TTY_HCO("TTY HCO (Hearing Carry Over)"),
+    TTY_VCO("TTY VCO (Voice Carry Over)")
+}
+
 data class JarvisPhoneSettings(
+    // Call Recording
     val recordingMode: RecordingMode = RecordingMode.AUTO_AI_CALLS,
     val recordingFormat: RecordingFormat = RecordingFormat.M4A,
+    // JARVIS AI Bridge (Cross-Repo Token Auth)
     val pairingToken: String = "JARVIS_RUPAM_BRIDGE_2026",
     val trustedPackageId: String = "com.rupam.jarvis.assistant",
+    val autoTrustTokenClients: Boolean = true,
     val autoAnswerEnabled: Boolean = true,
     val autoAnswerDelaySec: Int = 5,
+    // Calling Accounts & Dual-SIM
     val defaultSimPreference: Int = 0, // 0 = Ask Every Time, 1 = SIM 1, 2 = SIM 2
+    val sim1CarrierLabel: String = "Jio True 5G",
+    val sim2CarrierLabel: String = "Airtel 5G Plus",
+    val wifiCallingEnabled: Boolean = true,
+    // Assistive (Google Phone Parity)
+    val callerIdAndSpamEnabled: Boolean = true,
+    val filterSpamCallsEnabled: Boolean = true,
+    val verifiedCallsEnabled: Boolean = true,
+    val callerIdAnnouncementMode: CallerIdAnnouncementMode = CallerIdAnnouncementMode.NEVER,
+    val flipToSilenceEnabled: Boolean = true,
+    // Display Options (Google Phone Parity)
+    val sortOrder: ContactSortOrder = ContactSortOrder.FIRST_NAME,
+    val nameFormat: ContactNameFormat = ContactNameFormat.FIRST_NAME_FIRST,
+    // Sounds & Vibration (Google Phone Parity)
+    val playKeypadTones: Boolean = true,
+    val vibrateForCalls: Boolean = true,
+    val vibrateOnAnswerAndEnd: Boolean = true,
+    // Quick Responses (4 Editable Google Phone SMS Templates)
+    val quickResponses: List<String> = listOf(
+        "Can't talk right now. What's up?",
+        "I'll call you right back.",
+        "I'll call you later.",
+        "Can't talk now. Call me later?"
+    ),
+    // Voicemail, Accessibility, Nearby Places & Assisted Dialing
+    val voicemailNumberSim1: String = "*444#",
+    val voicemailNumberSim2: String = "52555",
+    val hearingAidCompatibility: Boolean = false,
+    val ttyMode: TtyAccessibilityMode = TtyAccessibilityMode.TTY_OFF,
+    val nearbyPlacesEnabled: Boolean = true,
+    val assistedDialingEnabled: Boolean = true,
+    val assistedDialingHomeCountry: String = "India (+91)",
+    val blockUnknownPrivateNumbers: Boolean = false,
     val emergencyNumbers: Set<String> = setOf("112", "100", "101", "102", "108", "911")
 )
 
@@ -58,14 +117,56 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
     private fun loadSettings(): JarvisPhoneSettings {
         val modeName = prefs.getString("recording_mode", RecordingMode.AUTO_AI_CALLS.name)
         val formatName = prefs.getString("recording_format", RecordingFormat.M4A.name)
+        val sortName = prefs.getString("sort_order", ContactSortOrder.FIRST_NAME.name)
+        val nameFmt = prefs.getString("name_format", ContactNameFormat.FIRST_NAME_FIRST.name)
+        val announceName = prefs.getString("caller_id_announce", CallerIdAnnouncementMode.NEVER.name)
+        val ttyName = prefs.getString("tty_mode", TtyAccessibilityMode.TTY_OFF.name)
+
+        val defaultReplies = listOf(
+            "Can't talk right now. What's up?",
+            "I'll call you right back.",
+            "I'll call you later.",
+            "Can't talk now. Call me later?"
+        )
+        val savedRepliesRaw = prefs.getString("quick_responses_v2", null)
+        val loadedReplies = if (!savedRepliesRaw.isNullOrBlank()) {
+            savedRepliesRaw.split("||").filter { it.isNotBlank() }.ifEmpty { defaultReplies }
+        } else {
+            defaultReplies
+        }
+
         return JarvisPhoneSettings(
             recordingMode = RecordingMode.entries.find { it.name == modeName } ?: RecordingMode.AUTO_AI_CALLS,
             recordingFormat = RecordingFormat.entries.find { it.name == formatName } ?: RecordingFormat.M4A,
             pairingToken = prefs.getString("pairing_token", "JARVIS_RUPAM_BRIDGE_2026") ?: "JARVIS_RUPAM_BRIDGE_2026",
             trustedPackageId = prefs.getString("trusted_pkg", "com.rupam.jarvis.assistant") ?: "com.rupam.jarvis.assistant",
+            autoTrustTokenClients = prefs.getBoolean("auto_trust_token_clients", true),
             autoAnswerEnabled = prefs.getBoolean("auto_answer_enabled", true),
             autoAnswerDelaySec = prefs.getInt("auto_answer_delay_sec", 5),
-            defaultSimPreference = prefs.getInt("default_sim_pref", 0)
+            defaultSimPreference = prefs.getInt("default_sim_pref", 0),
+            sim1CarrierLabel = prefs.getString("sim1_carrier_label", "Jio True 5G") ?: "Jio True 5G",
+            sim2CarrierLabel = prefs.getString("sim2_carrier_label", "Airtel 5G Plus") ?: "Airtel 5G Plus",
+            wifiCallingEnabled = prefs.getBoolean("wifi_calling_enabled", true),
+            callerIdAndSpamEnabled = prefs.getBoolean("caller_id_spam_enabled", true),
+            filterSpamCallsEnabled = prefs.getBoolean("filter_spam_calls", true),
+            verifiedCallsEnabled = prefs.getBoolean("verified_calls_enabled", true),
+            callerIdAnnouncementMode = CallerIdAnnouncementMode.entries.find { it.name == announceName }
+                ?: CallerIdAnnouncementMode.NEVER,
+            flipToSilenceEnabled = prefs.getBoolean("flip_to_silence", true),
+            sortOrder = ContactSortOrder.entries.find { it.name == sortName } ?: ContactSortOrder.FIRST_NAME,
+            nameFormat = ContactNameFormat.entries.find { it.name == nameFmt } ?: ContactNameFormat.FIRST_NAME_FIRST,
+            playKeypadTones = prefs.getBoolean("play_keypad_tones", true),
+            vibrateForCalls = prefs.getBoolean("vibrate_for_calls", true),
+            vibrateOnAnswerAndEnd = prefs.getBoolean("vibrate_on_answer_end", true),
+            quickResponses = loadedReplies,
+            voicemailNumberSim1 = prefs.getString("voicemail_sim1", "*444#") ?: "*444#",
+            voicemailNumberSim2 = prefs.getString("voicemail_sim2", "52555") ?: "52555",
+            hearingAidCompatibility = prefs.getBoolean("hearing_aid_compat", false),
+            ttyMode = TtyAccessibilityMode.entries.find { it.name == ttyName } ?: TtyAccessibilityMode.TTY_OFF,
+            nearbyPlacesEnabled = prefs.getBoolean("nearby_places_enabled", true),
+            assistedDialingEnabled = prefs.getBoolean("assisted_dialing_enabled", true),
+            assistedDialingHomeCountry = prefs.getString("assisted_dialing_country", "India (+91)") ?: "India (+91)",
+            blockUnknownPrivateNumbers = prefs.getBoolean("block_unknown_private", false)
         )
     }
 
@@ -77,9 +178,32 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
             .putString("recording_format", updated.recordingFormat.name)
             .putString("pairing_token", updated.pairingToken.trim())
             .putString("trusted_pkg", updated.trustedPackageId.trim())
+            .putBoolean("auto_trust_token_clients", updated.autoTrustTokenClients)
             .putBoolean("auto_answer_enabled", updated.autoAnswerEnabled)
             .putInt("auto_answer_delay_sec", updated.autoAnswerDelaySec)
             .putInt("default_sim_pref", updated.defaultSimPreference)
+            .putString("sim1_carrier_label", updated.sim1CarrierLabel)
+            .putString("sim2_carrier_label", updated.sim2CarrierLabel)
+            .putBoolean("wifi_calling_enabled", updated.wifiCallingEnabled)
+            .putBoolean("caller_id_spam_enabled", updated.callerIdAndSpamEnabled)
+            .putBoolean("filter_spam_calls", updated.filterSpamCallsEnabled)
+            .putBoolean("verified_calls_enabled", updated.verifiedCallsEnabled)
+            .putString("caller_id_announce", updated.callerIdAnnouncementMode.name)
+            .putBoolean("flip_to_silence", updated.flipToSilenceEnabled)
+            .putString("sort_order", updated.sortOrder.name)
+            .putString("name_format", updated.nameFormat.name)
+            .putBoolean("play_keypad_tones", updated.playKeypadTones)
+            .putBoolean("vibrate_for_calls", updated.vibrateForCalls)
+            .putBoolean("vibrate_on_answer_end", updated.vibrateOnAnswerAndEnd)
+            .putString("quick_responses_v2", updated.quickResponses.joinToString("||"))
+            .putString("voicemail_sim1", updated.voicemailNumberSim1)
+            .putString("voicemail_sim2", updated.voicemailNumberSim2)
+            .putBoolean("hearing_aid_compat", updated.hearingAidCompatibility)
+            .putString("tty_mode", updated.ttyMode.name)
+            .putBoolean("nearby_places_enabled", updated.nearbyPlacesEnabled)
+            .putBoolean("assisted_dialing_enabled", updated.assistedDialingEnabled)
+            .putString("assisted_dialing_country", updated.assistedDialingHomeCountry)
+            .putBoolean("block_unknown_private", updated.blockUnknownPrivateNumbers)
             .apply()
     }
 
@@ -96,7 +220,6 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
         val match = dao.findContactByNumber(digits.takeLast(10))
         if (match != null) return@withContext match.name
 
-        // Also check Android ContactsContract if permission granted
         if (hasPermission(Manifest.permission.READ_CONTACTS)) {
             try {
                 val uri = ContactsContract.PhoneLookup.CONTENT_FILTER_URI.buildUpon()
@@ -121,7 +244,10 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
 
     suspend fun isBlocked(phoneNumber: String): Boolean = withContext(Dispatchers.IO) {
         val normalized = normalizePhoneDigits(phoneNumber)
-        if (normalized.isEmpty()) false else dao.isNumberBlocked(normalized)
+        if (normalized.isEmpty()) {
+            return@withContext _settings.value.blockUnknownPrivateNumbers
+        }
+        dao.isNumberBlocked(normalized)
     }
 
     suspend fun blockNumber(phoneNumber: String, label: String = "Blocked Caller") {
@@ -166,7 +292,6 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
             dao.insertContact(entity)
         }
 
-        // Write through to system ContactsContract when WRITE_CONTACTS is granted
         if (existingId == null && hasPermission(Manifest.permission.WRITE_CONTACTS)) {
             try {
                 val ops = ArrayList<ContentProviderOperation>()
@@ -211,6 +336,19 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
 
     suspend fun deleteContact(contactId: Long) = withContext(Dispatchers.IO) {
         dao.deleteContactById(contactId)
+    }
+
+    suspend fun deleteCallLogEntry(logId: Long) = withContext(Dispatchers.IO) {
+        dao.deleteCallLogById(logId)
+    }
+
+    suspend fun clearAllCallHistory() = withContext(Dispatchers.IO) {
+        dao.clearAllCallLogs()
+        if (hasPermission(Manifest.permission.WRITE_CALL_LOG)) {
+            try {
+                appContext.contentResolver.delete(CallLog.Calls.CONTENT_URI, null, null)
+            } catch (_: Exception) {}
+        }
     }
 
     suspend fun deleteRecording(recording: CallRecordingEntity) = withContext(Dispatchers.IO) {
@@ -376,12 +514,12 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
                 label = "Family • SIM 1"
             ),
             ContactEntity(
-                name = "Rupam AI Lab",
+                name = "Rupam Khan",
                 phoneNumber = "+91 98300 75300",
                 normalizedNumber = "919830075300",
                 isFavorite = true,
                 simPreference = 1,
-                label = "JARVIS Core"
+                label = "JARVIS Core Architect"
             ),
             ContactEntity(
                 name = "Baba",
@@ -437,7 +575,6 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
         val dir = CallRecorderEngine.getRecordingsDir(appContext)
         val now = System.currentTimeMillis()
 
-        // Create two real playable audio recordings in the Recordings Vault
         val recFile1 = File(dir, "JARVIS_918045611223_${now - 1800_000L}.m4a")
         CallRecorderEngine.writeAcousticVoiceSimulationWav(recFile1, durationSec = 14, seedFreq = 310.0)
         val recId1 = dao.insertRecording(
@@ -492,7 +629,6 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
             )
         )
 
-        // Seed realistic Call Logs spanning Today, Yesterday & Earlier with AI-Handled and Recording badges
         val oneDayMs = 24L * 60L * 60L * 1000L
         dao.insertCallLog(
             CallLogEntity(
@@ -531,6 +667,19 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
                 simSlot = 1,
                 aiHandled = false,
                 recordingId = recId2
+            )
+        )
+        dao.insertCallLog(
+            CallLogEntity(
+                callId = "call_seed_maa_2b",
+                callerName = "Maa",
+                phoneNumber = "+91 98301 62045",
+                timestamp = now - oneDayMs - 1800_000L,
+                durationSec = 142,
+                callType = "OUTGOING",
+                simSlot = 1,
+                aiHandled = false,
+                recordingId = null
             )
         )
         dao.insertCallLog(
@@ -585,6 +734,31 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
 
         fun normalizePhoneDigits(phone: String): String {
             return phone.filter { it.isDigit() }
+        }
+
+        fun formatContactDisplayName(rawName: String, format: ContactNameFormat): String {
+            val parts = rawName.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+            if (parts.size <= 1) return rawName.trim()
+            return when (format) {
+                ContactNameFormat.FIRST_NAME_FIRST -> rawName.trim()
+                ContactNameFormat.LAST_NAME_FIRST -> {
+                    val last = parts.last()
+                    val rest = parts.dropLast(1).joinToString(" ")
+                    "$last, $rest"
+                }
+            }
+        }
+
+        fun extractSortKey(rawName: String, sortOrder: ContactSortOrder): String {
+            val parts = rawName.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+            if (parts.isEmpty()) return "#"
+            return when (sortOrder) {
+                ContactSortOrder.FIRST_NAME -> parts.joinToString(" ").lowercase()
+                ContactSortOrder.LAST_NAME -> {
+                    if (parts.size <= 1) parts.first().lowercase()
+                    else "${parts.last().lowercase()} ${parts.dropLast(1).joinToString(" ").lowercase()}"
+                }
+            }
         }
     }
 }

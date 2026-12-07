@@ -4,16 +4,25 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.speech.tts.TextToSpeech
 import android.telecom.Call
 import android.telecom.CallAudioState
 import android.telecom.TelecomManager
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.rupam.jarvis.phone.data.CallerIdAnnouncementMode
 import com.rupam.jarvis.phone.data.PhoneDataRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,8 +34,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 
 enum class CallLifecycleState {
     IDLE,
@@ -52,6 +61,7 @@ data class ActiveCallSession(
     val state: CallLifecycleState = CallLifecycleState.DIALING_OUTGOING,
     val isEmergencyBypass: Boolean = false,
     val isAiHandled: Boolean = false,
+    val isRingerSilenced: Boolean = false,
     val aiAutoAnswerCountdownSec: Int? = null,
     val aiStatusBanner: String? = null,
     val isMuted: Boolean = false,
@@ -69,8 +79,9 @@ data class ActiveCallSession(
 /**
  * Central real-time Telecom engine coordinating `JarvisInCallService`, `NativeInCallActivity`,
  * `CallRecorderEngine`, and `JarvisBridgeService`.
- * Enforces the hardcoded Emergency Bypass (`112, 100, 101, 102, 108, 911`) and the
- * 5s + 800ms timeout Auto-Answer Failsafe Handshake.
+ * Enforces the hardcoded Emergency Bypass (`112, 100, 101, 102, 108, 911`), the
+ * 5s + 800ms timeout Auto-Answer Failsafe Handshake, Flip-to-Silence accelerometer monitoring,
+ * and Spoken Caller ID Announcement via Android TextToSpeech.
  */
 object TelecomCallCoordinator {
     private const val TAG = "TelecomCoordinator"
@@ -82,6 +93,12 @@ object TelecomCallCoordinator {
     private var autoAnswerFailsafeJob: Job? = null
     private var toneGenerator: ToneGenerator? = null
 
+    private var ttsEngine: TextToSpeech? = null
+    private var isTtsReady = false
+    private var sensorManager: SensorManager? = null
+    private var flipListenerRegistered = false
+    private var sawFaceUpDuringRing = false
+
     var activeInCallService: JarvisInCallService? = null
     private val nativeCalls = mutableMapOf<String, Call>()
 
@@ -91,9 +108,113 @@ object TelecomCallCoordinator {
     private val _lastQuickReplyToast = MutableStateFlow<String?>(null)
     val lastQuickReplyToast: StateFlow<String?> = _lastQuickReplyToast.asStateFlow()
 
+    private val flipToSilenceSensorListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent?) {
+            event ?: return
+            if (event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
+            val z = event.values.getOrNull(2) ?: return
+            if (z > 3.0f) {
+                sawFaceUpDuringRing = true
+            } else if (sawFaceUpDuringRing && z < -8.0f) {
+                silenceIncomingRinger(reason = "Flip to Silence engaged")
+            }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+
     fun isEmergencyNumber(phoneNumber: String): Boolean {
         val clean = phoneNumber.filter { it.isDigit() }
         return EMERGENCY_NUMBERS.contains(clean) || EMERGENCY_NUMBERS.contains(phoneNumber.trim())
+    }
+
+    fun silenceIncomingRinger(context: Context? = null, reason: String = "Ringer silenced") {
+        val cur = _currentCall.value ?: return
+        if (cur.state != CallLifecycleState.INCOMING_RINGING || cur.isRingerSilenced) return
+        try {
+            ttsEngine?.stop()
+            if (context != null) {
+                val tm = context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+                if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED) {
+                    tm?.silenceRinger()
+                }
+            }
+        } catch (_: Exception) {}
+        _currentCall.value = cur.copy(
+            isRingerSilenced = true,
+            aiStatusBanner = reason
+        )
+        unregisterFlipToSilenceSensor()
+    }
+
+    private fun registerFlipToSilenceSensorIfEnabled(context: Context) {
+        val settings = PhoneDataRepository.getInstance(context).settings.value
+        if (!settings.flipToSilenceEnabled) return
+        try {
+            val sm = context.applicationContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
+            val accel = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return
+            sensorManager = sm
+            sawFaceUpDuringRing = true
+            sm.registerListener(flipToSilenceSensorListener, accel, SensorManager.SENSOR_DELAY_NORMAL)
+            flipListenerRegistered = true
+        } catch (_: Exception) {}
+    }
+
+    private fun unregisterFlipToSilenceSensor() {
+        if (flipListenerRegistered) {
+            try {
+                sensorManager?.unregisterListener(flipToSilenceSensorListener)
+            } catch (_: Exception) {}
+            flipListenerRegistered = false
+        }
+    }
+
+    private fun announceCallerIdIfEnabled(context: Context, callerName: String) {
+        val settings = PhoneDataRepository.getInstance(context).settings.value
+        val mode = settings.callerIdAnnouncementMode
+        if (mode == CallerIdAnnouncementMode.NEVER) return
+
+        if (mode == CallerIdAnnouncementMode.HEADSET_ONLY) {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            @Suppress("DEPRECATION")
+            val hasHeadset = am?.isWiredHeadsetOn == true || am?.isBluetoothA2dpOn == true || am?.isBluetoothScoOn == true
+            if (!hasHeadset) return
+        }
+
+        val phrase = "Incoming call from $callerName"
+        try {
+            if (ttsEngine == null) {
+                ttsEngine = TextToSpeech(context.applicationContext) { status ->
+                    if (status == TextToSpeech.SUCCESS) {
+                        isTtsReady = true
+                        ttsEngine?.language = Locale.US
+                        ttsEngine?.speak(phrase, TextToSpeech.QUEUE_FLUSH, null, "jarvis_caller_id")
+                    }
+                }
+            } else if (isTtsReady) {
+                ttsEngine?.speak(phrase, TextToSpeech.QUEUE_FLUSH, null, "jarvis_caller_id")
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun vibrateOnCallEventIfEnabled(context: Context) {
+        val settings = PhoneDataRepository.getInstance(context).settings.value
+        if (!settings.vibrateOnAnswerAndEnd) return
+        try {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vibrator?.vibrate(VibrationEffect.createOneShot(45L, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator?.vibrate(45L)
+            }
+        } catch (_: Exception) {}
     }
 
     /**
@@ -132,7 +253,6 @@ object TelecomCallCoordinator {
                 audioRoute = initialRoute
             )
 
-            // Try placing real system cellular call if permission is granted
             tryPlaceSystemCellularCall(context, cleanNumber, simSlot)
 
             if (launchUi) {
@@ -146,7 +266,6 @@ object TelecomCallCoordinator {
                 isAiHandled = false
             )
 
-            // If no hardware SIM / InCallService binds within 1.5s, transition to live active state
             delay(1400L)
             val cur = _currentCall.value
             if (cur != null && cur.callId == callId && cur.state == CallLifecycleState.DIALING_OUTGOING && nativeCalls.isEmpty()) {
@@ -209,6 +328,8 @@ object TelecomCallCoordinator {
                 }
             )
 
+            registerFlipToSilenceSensorIfEnabled(context)
+            announceCallerIdIfEnabled(context, resolvedName)
             launchNativeInCallActivity(context)
             JarvisBridgeService.notifyIncomingCall(callId, phoneNumber, resolvedName)
 
@@ -249,7 +370,6 @@ object TelecomCallCoordinator {
                 aiStatusBanner = "Verifying callback.isAiReadyForCall() [800ms timeout]..."
             )
 
-            // Execute 800ms timeout handshake
             val isReady = JarvisBridgeService.checkAiReadyWithTimeout(
                 callId = callId,
                 phoneNumber = phoneNumber,
@@ -281,6 +401,11 @@ object TelecomCallCoordinator {
         answeredByJarvisAi: Boolean = false
     ): Boolean {
         autoAnswerFailsafeJob?.cancel()
+        unregisterFlipToSilenceSensor()
+        try {
+            ttsEngine?.stop()
+        } catch (_: Exception) {}
+
         val cur = _currentCall.value ?: return false
         if (callId != null && cur.callId != callId) return false
 
@@ -289,6 +414,7 @@ object TelecomCallCoordinator {
 
         nativeCalls[cur.callId]?.answer(android.telecom.VideoProfile.STATE_AUDIO_ONLY)
         setAudioRoute(context, if (targetSpeaker) AudioRouteMode.SPEAKER else AudioRouteMode.EARPIECE)
+        vibrateOnCallEventIfEnabled(context)
         onCallConnectedInternal(context, cur.callId, aiHandled = isAi)
         return true
     }
@@ -317,7 +443,6 @@ object TelecomCallCoordinator {
 
         startCallDurationTimer(callId)
 
-        // Check Auto-Record rules
         val settings = PhoneDataRepository.getInstance(context).settings.value
         val shouldAutoRecord = when (settings.recordingMode) {
             RecordingMode.AUTO_ALL_CALLS -> true
@@ -345,10 +470,6 @@ object TelecomCallCoordinator {
         )
     }
 
-    /**
-     * Live human -> JARVIS AI handover during an active call:
-     * Switches to speakerphone, starts recording if Auto-Record AI is enabled, and signals `onAiHandoverRequested()`.
-     */
     fun handoverToJarvisAi(context: Context) {
         val cur = _currentCall.value ?: return
         if (cur.isEmergencyBypass) return
@@ -377,10 +498,6 @@ object TelecomCallCoordinator {
         JarvisBridgeService.notifyCallStateChanged(cur.callId, "ACTIVE_AI_HANDOVER", cur.phoneNumber, true)
     }
 
-    /**
-     * 1-Tap User Manual Takeover from JARVIS AI:
-     * Immediately fires `onUserManualTakeover(callId)`, switches audio route to Earpiece, and lets user speak.
-     */
     fun userManualTakeoverFromAi(context: Context) {
         val cur = _currentCall.value ?: return
         setAudioRoute(context, AudioRouteMode.EARPIECE)
@@ -398,6 +515,10 @@ object TelecomCallCoordinator {
     fun rejectOrDisconnectCall(context: Context, callId: String? = null, quickSmsReply: String? = null): Boolean {
         autoAnswerFailsafeJob?.cancel()
         callTimerJob?.cancel()
+        unregisterFlipToSilenceSensor()
+        try {
+            ttsEngine?.stop()
+        } catch (_: Exception) {}
 
         val cur = _currentCall.value ?: return false
         if (callId != null && cur.callId != callId) return false
@@ -412,8 +533,8 @@ object TelecomCallCoordinator {
             } catch (_: Exception) {}
         }
         nativeCalls.remove(cur.callId)
+        vibrateOnCallEventIfEnabled(context)
 
-        // Stop any active call recording and save metadata
         val completedRecording = CallRecorderEngine.stopRecording(context, wasAiHandledOverride = cur.isAiHandled)
 
         val finalType = when {
@@ -423,8 +544,12 @@ object TelecomCallCoordinator {
         }
 
         if (!quickSmsReply.isNullOrBlank()) {
-            _lastQuickReplyToast.value = "Sent SMS to ${cur.callerName}: \"$quickSmsReply\""
+            _lastQuickReplyToast.value = "Quick Reply to ${cur.callerName}: \"$quickSmsReply\""
             sendQuickSmsIntentIfPossible(context, cur.phoneNumber, quickSmsReply)
+            JarvisBridgeService.appendLog(
+                "OUTBOUND",
+                "Sent Quick SMS Reply to ${cur.phoneNumber}: \"$quickSmsReply\""
+            )
         }
 
         scope.launch {
@@ -465,6 +590,7 @@ object TelecomCallCoordinator {
     fun setAudioRoute(context: Context, route: AudioRouteMode): Boolean {
         val cur = _currentCall.value
         try {
+            @Suppress("DEPRECATION")
             activeInCallService?.setAudioRoute(route.telecomRoute)
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             if (audioManager != null) {
@@ -505,7 +631,6 @@ object TelecomCallCoordinator {
                     aiStatusBanner = "Added $secondName on Line 2 (Hold / Swap / Merge Ready)"
                 )
             } else {
-                // Swap primary and secondary line
                 val prevName = cur.callerName
                 val prevNum = cur.phoneNumber
                 _currentCall.value = cur.copy(
@@ -532,17 +657,21 @@ object TelecomCallCoordinator {
         )
     }
 
-    fun sendDtmfTone(digit: Char) {
+    fun sendDtmfTone(digit: Char, context: Context? = null) {
         val cur = _currentCall.value
         if (cur != null) {
             nativeCalls[cur.callId]?.playDtmfTone(digit)
             nativeCalls[cur.callId]?.stopDtmfTone()
             _currentCall.value = cur.copy(dtmfHistory = (cur.dtmfHistory + digit).takeLast(16))
         }
-        playLocalDtmfFeedback(digit)
+        playLocalDtmfFeedback(digit, context)
     }
 
-    fun playLocalDtmfFeedback(digit: Char) {
+    fun playLocalDtmfFeedback(digit: Char, context: Context? = null) {
+        if (context != null) {
+            val playTones = PhoneDataRepository.getInstance(context).settings.value.playKeypadTones
+            if (!playTones) return
+        }
         val toneType = when (digit) {
             '0' -> ToneGenerator.TONE_DTMF_0
             '1' -> ToneGenerator.TONE_DTMF_1
@@ -644,6 +773,7 @@ object TelecomCallCoordinator {
             obj.put("isIncoming", cur.isIncoming)
             obj.put("isAiHandled", cur.isAiHandled)
             obj.put("isEmergencyBypass", cur.isEmergencyBypass)
+            obj.put("isRingerSilenced", cur.isRingerSilenced)
             obj.put("isMuted", cur.isMuted)
             obj.put("isOnHold", cur.isOnHold)
             obj.put("audioRoute", cur.audioRoute.name)
@@ -674,8 +804,6 @@ object TelecomCallCoordinator {
         }
         try {
             val telecomManager = context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager ?: return
-            // Only invoke TelecomManager.placeCall if we are currently the system default dialer,
-            // so we don't hand off to another dialer app during standalone emulator testing.
             if (telecomManager.defaultDialerPackage == context.packageName) {
                 val uri = Uri.fromParts("tel", phoneNumber, null)
                 val extras = Bundle()
@@ -700,7 +828,7 @@ object TelecomCallCoordinator {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (smsIntent.resolveActivity(context.packageManager) != null) {
-                // Available if user desires external SMS composer
+                context.startActivity(smsIntent)
             }
         } catch (_: Exception) {}
     }

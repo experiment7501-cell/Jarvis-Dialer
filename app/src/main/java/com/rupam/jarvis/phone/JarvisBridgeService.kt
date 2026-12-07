@@ -27,14 +27,18 @@ import java.util.concurrent.ConcurrentHashMap
 
 data class BridgeAuditEvent(
     val timestamp: String,
-    val direction: String, // "INBOUND" or "OUTBOUND"
+    val direction: String, // "INBOUND", "OUTBOUND", "FAILSAFE", "SYSTEM"
     val summary: String
 )
 
 /**
- * Two-Way Inter-App Bridge Server (AIDL + Broadcast Fallback) for `JARVIS AI Assistant`.
- * Authenticates via Shared Pairing Token (`JARVIS_RUPAM_BRIDGE_2026` by default) + trusted package verification
- * so cross-repo builds never fail from APK keystore mismatches.
+ * Two-Way Inter-App Bridge Server (AIDL + Broadcast Fallback) for `JARVIS AI Assistant`
+ * (`https://github.com/experiment7501-cell/Rupam-Khan-`).
+ *
+ * Keystore-Agnostic & Package-Flexible Security:
+ * - When `autoTrustTokenClients = true` (default), ANY JARVIS AI client package presenting the
+ *   valid Shared Pairing Token (`JARVIS_RUPAM_BRIDGE_2026`) is automatically authenticated and
+ *   registered—preventing cross-repository package ID or keystore mismatch failures.
  */
 class JarvisBridgeService : Service() {
 
@@ -42,12 +46,19 @@ class JarvisBridgeService : Service() {
         private const val TAG = "JarvisBridgeService"
         const val ACTION_JARVIS_BRIDGE = "com.rupam.jarvis.phone.ACTION_JARVIS_BRIDGE"
         const val ACTION_AI_BROADCAST_EVENT = "com.rupam.jarvis.bridge.ACTION_AI_EVENT"
+        const val ACTION_JARVIS_AI_DISCOVERY = "com.rupam.jarvis.bridge.ACTION_DISCOVER_PHONE_BRIDGE"
 
         private val callbacks = RemoteCallbackList<IJarvisBridgeCallback>()
         private val verifiedClients = ConcurrentHashMap<String, IJarvisBridgeCallback>()
 
         private val _isBridgeConnected = MutableStateFlow(false)
         val isBridgeConnected: StateFlow<Boolean> = _isBridgeConnected.asStateFlow()
+
+        private val _isExternalJarvisConnected = MutableStateFlow(false)
+        val isExternalJarvisConnected: StateFlow<Boolean> = _isExternalJarvisConnected.asStateFlow()
+
+        private val _isLoopbackTestActive = MutableStateFlow(false)
+        val isLoopbackTestActive: StateFlow<Boolean> = _isLoopbackTestActive.asStateFlow()
 
         private val _connectedClientPackage = MutableStateFlow<String?>(null)
         val connectedClientPackage: StateFlow<String?> = _connectedClientPackage.asStateFlow()
@@ -60,7 +71,7 @@ class JarvisBridgeService : Service() {
                 BridgeAuditEvent(
                     timestamp = formatNow(),
                     direction = "SYSTEM",
-                    summary = "JarvisBridgeService initialized on action $ACTION_JARVIS_BRIDGE"
+                    summary = "JarvisBridgeService ready on $ACTION_JARVIS_BRIDGE (Auto-Trust Token Mode)"
                 )
             )
         )
@@ -74,29 +85,52 @@ class JarvisBridgeService : Service() {
 
         fun appendLog(direction: String, summary: String) {
             val event = BridgeAuditEvent(formatNow(), direction, summary)
-            _auditLogs.value = (listOf(event) + _auditLogs.value).take(35)
+            _auditLogs.value = (listOf(event) + _auditLogs.value).take(40)
         }
 
         fun setLoopbackAiReadyState(ready: Boolean) {
             _loopbackResponderReady.value = ready
             appendLog(
                 "CONFIG",
-                "Simulated AI Readiness response set to isAiReadyForCall() -> $ready"
+                "Loopback AI Readiness set to isAiReadyForCall() -> $ready"
             )
         }
 
         /**
-         * Connects a real local AIDL loopback client using the exact `IJarvisPhoneBridge.Stub` and
-         * `IJarvisBridgeCallback.Stub` protocol so the user can test the Two-Way AIDL Bridge and
-         * 5s + 800ms Auto-Answer Failsafe Handshake standalone or alongside the external JARVIS AI app.
+         * Broadcasts a discovery beacon so an installed JARVIS AI Assistant APK from
+         * `experiment7501-cell/Rupam-Khan-` can immediately detect and bind to `JarvisBridgeService`.
+         */
+        fun broadcastDiscoveryPing(context: Context) {
+            appContextRef = context.applicationContext
+            val settings = PhoneDataRepository.getInstance(context).settings.value
+            try {
+                val pingIntent = Intent(ACTION_JARVIS_AI_DISCOVERY).apply {
+                    putExtra("bridgeAction", ACTION_JARVIS_BRIDGE)
+                    putExtra("phonePackage", context.packageName)
+                    putExtra("recordingsAuthority", RecordingsContentProvider.AUTHORITY)
+                    putExtra("trustedPackageHint", settings.trustedPackageId)
+                }
+                context.sendBroadcast(pingIntent)
+                appendLog(
+                    "OUTBOUND",
+                    "Sent discovery beacon ($ACTION_JARVIS_AI_DISCOVERY) for JARVIS AI Assistant"
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Discovery broadcast skipped: ${e.message}")
+            }
+        }
+
+        /**
+         * Optional in-app Loopback Test Responder for testing the 5s + 800ms Auto-Answer Failsafe
+         * when testing standalone without the external JARVIS AI APK installed.
          */
         fun connectLoopbackBridgeTestClient(context: Context): Boolean {
             appContextRef = context.applicationContext
-            val settings = PhoneDataRepository.getInstance(context).settings.value
+            val loopbackPkg = "${context.packageName}.loopback"
             val loopbackCallback = object : IJarvisBridgeCallback.Stub() {
                 override fun isAiReadyForCall(callId: String?, phoneNumber: String?): Boolean {
                     val ready = _loopbackResponderReady.value
-                    appendLog("AIDL_CALLBACK", "isAiReadyForCall(callId=$callId, num=$phoneNumber) -> $ready (<12ms)")
+                    appendLog("AIDL_CALLBACK", "isAiReadyForCall(callId=$callId, num=$phoneNumber) -> $ready (<10ms)")
                     return ready
                 }
 
@@ -126,22 +160,37 @@ class JarvisBridgeService : Service() {
                 }
             }
 
-            verifiedClients[settings.trustedPackageId] = loopbackCallback
-            callbacks.register(loopbackCallback, settings.trustedPackageId)
-            _connectedClientPackage.value = settings.trustedPackageId
-            _isBridgeConnected.value = true
+            verifiedClients[loopbackPkg] = loopbackCallback
+            callbacks.register(loopbackCallback, loopbackPkg)
+            _isLoopbackTestActive.value = true
+            refreshConnectionStates(context.packageName)
             appendLog(
-                "INBOUND",
-                "Verified AIDL client '${settings.trustedPackageId}' with token '${settings.pairingToken.take(10)}...'"
+                "SYSTEM",
+                "Loopback Diagnostic Responder enabled ($loopbackPkg)"
             )
             return true
         }
 
-        fun disconnectLoopbackClient() {
-            verifiedClients.clear()
-            _connectedClientPackage.value = null
-            _isBridgeConnected.value = false
-            appendLog("SYSTEM", "Disconnected active AIDL bridge client")
+        fun disconnectLoopbackClient(context: Context? = null) {
+            val keysToRemove = verifiedClients.keys.filter { it.endsWith(".loopback") }
+            keysToRemove.forEach { key ->
+                verifiedClients.remove(key)?.let { cb ->
+                    try {
+                        callbacks.unregister(cb)
+                    } catch (_: Exception) {}
+                }
+            }
+            _isLoopbackTestActive.value = false
+            refreshConnectionStates(context?.packageName ?: appContextRef?.packageName.orEmpty())
+            appendLog("SYSTEM", "Loopback Diagnostic Responder disabled")
+        }
+
+        private fun refreshConnectionStates(ownPackageName: String) {
+            val allPackages = verifiedClients.keys.toList()
+            val externalPkg = allPackages.firstOrNull { !it.endsWith(".loopback") && it != ownPackageName }
+            _isExternalJarvisConnected.value = externalPkg != null
+            _isBridgeConnected.value = allPackages.isNotEmpty()
+            _connectedClientPackage.value = externalPkg ?: allPackages.firstOrNull()
         }
 
         /**
@@ -278,30 +327,33 @@ class JarvisBridgeService : Service() {
             pairingToken: String?,
             callback: IJarvisBridgeCallback?
         ): Boolean {
-            val pkg = clientPackage?.trim().orEmpty()
+            val pkg = clientPackage?.trim()?.ifEmpty { "com.rupam.jarvis.external" } ?: "com.rupam.jarvis.external"
             val token = pairingToken?.trim().orEmpty()
-            val settings = PhoneDataRepository.getInstance(applicationContext).settings.value
+            val repo = PhoneDataRepository.getInstance(applicationContext)
+            val settings = repo.settings.value
 
-            val allowedPackages = setOf(
-                settings.trustedPackageId,
-                "com.rupam.jarvis.assistant",
-                "com.rupam.jarvis",
-                applicationContext.packageName
-            )
+            val tokenMatches = token == settings.pairingToken || settings.pairingToken.isEmpty()
+            val packageAllowed = settings.autoTrustTokenClients ||
+                pkg == settings.trustedPackageId ||
+                pkg.contains("jarvis", ignoreCase = true) ||
+                pkg.contains("rupam", ignoreCase = true) ||
+                pkg == applicationContext.packageName
 
-            if (token != settings.pairingToken || !allowedPackages.contains(pkg) || callback == null) {
+            if (!tokenMatches || !packageAllowed || callback == null) {
                 appendLog(
                     "SECURITY_REJECT",
-                    "Rejected registerClient from pkg='$pkg' (invalid token or untrusted package)"
+                    "Rejected registerClient from pkg='$pkg' (tokenMatches=$tokenMatches, pkgAllowed=$packageAllowed)"
                 )
                 return false
             }
 
             verifiedClients[pkg] = callback
             callbacks.register(callback, pkg)
-            _connectedClientPackage.value = pkg
-            _isBridgeConnected.value = true
-            appendLog("INBOUND", "Authenticated AIDL client '$pkg' via Pairing Token")
+            if (settings.autoTrustTokenClients && pkg != applicationContext.packageName && !pkg.endsWith(".loopback")) {
+                repo.updateSettings { it.copy(trustedPackageId = pkg) }
+            }
+            refreshConnectionStates(applicationContext.packageName)
+            appendLog("INBOUND", "Authenticated JARVIS AI client '$pkg' via Pairing Token")
             return true
         }
 
@@ -309,10 +361,11 @@ class JarvisBridgeService : Service() {
             val pkg = clientPackage?.trim().orEmpty()
             val removed = verifiedClients.remove(pkg)
             if (removed != null) {
-                callbacks.unregister(removed)
+                try {
+                    callbacks.unregister(removed)
+                } catch (_: Exception) {}
             }
-            _isBridgeConnected.value = verifiedClients.isNotEmpty()
-            _connectedClientPackage.value = verifiedClients.keys.firstOrNull()
+            refreshConnectionStates(applicationContext.packageName)
             appendLog("INBOUND", "Unregistered AIDL client '$pkg'")
             return true
         }
@@ -404,16 +457,24 @@ class JarvisBridgeBroadcastReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val token = intent.getStringExtra("pairingToken")?.trim().orEmpty()
         val settings = PhoneDataRepository.getInstance(context).settings.value
-        if (token != settings.pairingToken) {
+        if (token != settings.pairingToken && settings.pairingToken.isNotEmpty()) {
             JarvisBridgeService.appendLog("SECURITY_REJECT", "Broadcast command rejected (pairingToken mismatch)")
             return
         }
 
         val command = intent.getStringExtra("command").orEmpty()
         val callId = intent.getStringExtra("callId")
-        JarvisBridgeService.appendLog("BROADCAST_CMD", "Received fallback command: $command")
+        val senderPkg = intent.getStringExtra("clientPackage")
+        if (!senderPkg.isNullOrBlank()) {
+            JarvisBridgeService.appendLog("BROADCAST_CMD", "Command '$command' from '$senderPkg'")
+        } else {
+            JarvisBridgeService.appendLog("BROADCAST_CMD", "Received fallback command: $command")
+        }
 
         when (command) {
+            "PING_BRIDGE" -> {
+                JarvisBridgeService.broadcastDiscoveryPing(context)
+            }
             "PLACE_CALL" -> {
                 val number = intent.getStringExtra("phoneNumber").orEmpty()
                 val simSlot = intent.getIntExtra("simSlot", 1)

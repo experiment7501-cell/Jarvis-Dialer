@@ -556,6 +556,10 @@ private fun IncomingCallClayControls(
     onLetJarvisAnswer: () -> Unit,
     onDeclineCall: (String?) -> Unit
 ) {
+    val context = LocalContext.current
+    val repo = remember { com.rupam.jarvis.phone.data.PhoneDataRepository.getInstance(context) }
+    val settings by repo.settings.collectAsStateWithLifecycle()
+
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -569,18 +573,13 @@ private fun IncomingCallClayControls(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Decline with Quick Reply",
+                        text = "Decline with Quick Response",
                         fontFamily = PlusJakartaSansFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp,
                         color = WarmSlateCharcoal
                     )
-                    val replies = listOf(
-                        "Can't talk right now, I'll call you back.",
-                        "In a meeting — please send a message.",
-                        "On my way! Be there in 5 minutes."
-                    )
-                    replies.forEach { reply ->
+                    settings.quickResponses.forEach { reply ->
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -614,11 +613,32 @@ private fun IncomingCallClayControls(
             )
         }
 
-        TactileClayPillButton(
-            text = if (showQuickSmsSheet) "Hide Replies" else "Quick SMS Reply",
-            icon = Icons.AutoMirrored.Rounded.Message,
-            onClick = onToggleQuickSms
-        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TactileClayPillButton(
+                text = if (showQuickSmsSheet) "Hide Replies" else "Reply",
+                icon = Icons.AutoMirrored.Rounded.Message,
+                onClick = onToggleQuickSms
+            )
+            if (!session.isRingerSilenced) {
+                TactileClayPillButton(
+                    text = "Silence",
+                    icon = Icons.Rounded.MicOff,
+                    containerColor = WarmCottonRecessed,
+                    onClick = {
+                        TelecomCallCoordinator.silenceIncomingRinger(context, "Ringer silenced")
+                    }
+                )
+            } else {
+                ClayBadgePill(
+                    text = "Ringer Silenced",
+                    backgroundColor = JarvisAmberSoft,
+                    textColor = JarvisAmberDark
+                )
+            }
+        }
 
         Row(
             modifier = Modifier

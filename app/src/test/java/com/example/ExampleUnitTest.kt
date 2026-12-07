@@ -4,6 +4,9 @@ import com.rupam.jarvis.phone.CallRecorderEngine
 import com.rupam.jarvis.phone.TelecomCallCoordinator
 import com.rupam.jarvis.phone.data.CallLogEntity
 import com.rupam.jarvis.phone.data.ContactEntity
+import com.rupam.jarvis.phone.data.ContactNameFormat
+import com.rupam.jarvis.phone.data.ContactSortOrder
+import com.rupam.jarvis.phone.data.PhoneDataRepository
 import com.rupam.jarvis.phone.ui.SmartRecentsGrouper
 import com.rupam.jarvis.phone.ui.T9PredictiveMatcher
 import org.junit.Assert.assertEquals
@@ -103,6 +106,26 @@ class ExampleUnitTest {
             assertTrue("Expected $num to trigger emergency bypass", TelecomCallCoordinator.isEmergencyNumber(num))
         }
         assertFalse(TelecomCallCoordinator.isEmergencyNumber("+91 98301 62045"))
+    }
+
+    @Test
+    fun googlePhoneDisplayOptions_formatAndSortContacts() {
+        assertEquals(
+            "Arjun Mehta",
+            PhoneDataRepository.formatContactDisplayName("Arjun Mehta", ContactNameFormat.FIRST_NAME_FIRST)
+        )
+        assertEquals(
+            "Mehta, Arjun",
+            PhoneDataRepository.formatContactDisplayName("Arjun Mehta", ContactNameFormat.LAST_NAME_FIRST)
+        )
+        assertEquals(
+            "arjun mehta",
+            PhoneDataRepository.extractSortKey("Arjun Mehta", ContactSortOrder.FIRST_NAME)
+        )
+        assertEquals(
+            "mehta arjun",
+            PhoneDataRepository.extractSortKey("Arjun Mehta", ContactSortOrder.LAST_NAME)
+        )
     }
 
     @Test

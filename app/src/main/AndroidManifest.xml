@@ -33,8 +33,14 @@
     <queries>
         <package android:name="com.rupam.jarvis.assistant" />
         <package android:name="com.rupam.jarvis" />
+        <package android:name="com.rupam.khan.jarvis" />
+        <package android:name="com.rupam.khan" />
+        <package android:name="com.jarvis.assistant" />
         <intent>
             <action android:name="com.rupam.jarvis.bridge.ACTION_AI_EVENT" />
+        </intent>
+        <intent>
+            <action android:name="com.rupam.jarvis.bridge.ACTION_DISCOVER_PHONE_BRIDGE" />
         </intent>
     </queries>
 
