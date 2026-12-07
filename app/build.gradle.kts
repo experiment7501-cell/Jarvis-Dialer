@@ -16,8 +16,9 @@ android {
     applicationId = "com.rupam.jarvis.phone"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    val autoVersionCode = ((System.currentTimeMillis() / 10_000L) - 170_000_000L).toInt().coerceAtLeast(2)
+    versionCode = autoVersionCode
+    versionName = "2.5.$autoVersionCode"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
