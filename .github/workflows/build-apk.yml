@@ -118,12 +118,18 @@ jobs:
           set -euo pipefail
 
           # 1. Ensure valid debug.keystore exists (used by debugConfig and unified fallback signing)
-          if [ ! -s "debug.keystore" ] && [ -s "debug.keystore.base64" ]; then
+          USED_REPO_DEBUG_KEYSTORE="false"
+          if [ -s "debug.keystore" ] && keytool -list -keystore debug.keystore -storepass android >/dev/null 2>&1; then
+            USED_REPO_DEBUG_KEYSTORE="true"
+          elif [ -s "debug.keystore.base64" ]; then
             tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
+            if [ -s "debug.keystore" ] && keytool -list -keystore debug.keystore -storepass android >/dev/null 2>&1; then
+              USED_REPO_DEBUG_KEYSTORE="true"
+            fi
           fi
 
-          if [ ! -s "debug.keystore" ] || ! keytool -list -keystore debug.keystore -storepass android >/dev/null 2>&1; then
-            echo "Generating fresh fallback debug.keystore..."
+          if [ "$USED_REPO_DEBUG_KEYSTORE" != "true" ]; then
+            echo "WARNING: Neither debug.keystore nor debug.keystore.base64 was found; generating fresh fallback debug.keystore."
             rm -f debug.keystore
             keytool -genkeypair -v -keystore debug.keystore \
               -storepass android -alias androiddebugkey \
@@ -168,7 +174,11 @@ jobs:
               -deststorepass android \
               -destkeypass android \
               -destalias upload; then
-              SIGNING_MODE="Unified Persistent Keystore"
+              if [ "$USED_REPO_DEBUG_KEYSTORE" = "true" ]; then
+                SIGNING_MODE="Unified Persistent Keystore"
+              else
+                SIGNING_MODE="Ephemeral Fallback Keystore (Add KEYSTORE_BASE64 secret for persistent updates)"
+              fi
             else
               echo "WARNING: Keystore import failed; generating standalone fallback upload keystore."
               rm -f my-upload-key.jks
@@ -176,7 +186,7 @@ jobs:
                 -storepass android -alias upload \
                 -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
                 -dname "CN=JARVIS Phone Release,O=JARVIS,C=US"
-              SIGNING_MODE="Fallback Generated Keystore"
+              SIGNING_MODE="Ephemeral Fallback Keystore"
             fi
             RESOLVED_STORE_PASSWORD="android"
             RESOLVED_KEY_PASSWORD="android"
@@ -318,23 +328,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 1. Point the 'latest' git tag cleanly to GITHUB_SHA (handles annotated/stale tags safely)
-          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/latest" >/dev/null 2>&1; then
-            if ! gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" \
-              -f sha="$GITHUB_SHA" \
-              -F force=true >/dev/null 2>&1; then
-              gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" >/dev/null 2>&1 || true
-              gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
-                -f ref="refs/tags/latest" \
-                -f sha="$GITHUB_SHA" >/dev/null
-            fi
-          else
-            gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
-              -f ref="refs/tags/latest" \
-              -f sha="$GITHUB_SHA" >/dev/null
-          fi
-
-          # 2. Remove any stale draft releases tied to tag 'latest' that could collide
+          # 1. Remove any stale draft releases tied to tag 'latest'
           DRAFT_IDS=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
             --jq '.[] | select(.draft == true and .tag_name == "latest") | .id' || true)
           if [ -n "$DRAFT_IDS" ]; then
@@ -343,54 +337,38 @@ jobs:
             done <<< "$DRAFT_IDS"
           fi
 
-          # 3. Find existing published release with tag 'latest' (if any)
-          RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/latest" --jq '.id' 2>/dev/null || true)
+          # 2. Delete previous 'latest' release and tag so GitHub refreshes published_at to "just now"
+          if gh release view latest --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release delete latest \
+              --repo "${GITHUB_REPOSITORY}" \
+              --yes \
+              --cleanup-tag || true
+          fi
+          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" >/dev/null 2>&1 || true
+          sleep 2
 
+          # 3. Create a brand-new 'latest' release targeting GITHUB_SHA with the single fresh APK
+          gh release create latest dist/JARVIS-Phone-latest.apk \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "$GITHUB_SHA" \
+            --title "JARVIS Phone v${VERSION_NAME:-latest} — Latest Release" \
+            --notes-file dist/RELEASE_NOTES.md \
+            --latest
+
+          RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/latest" --jq '.id' || true)
           if [ -n "$RELEASE_ID" ]; then
-            # Explicitly remove all old release assets before uploading the fresh APK
-            ASSET_IDS=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100" \
-              --jq '.[].id' || true)
-            if [ -n "$ASSET_IDS" ]; then
-              while IFS= read -r asset_id; do
-                [ -n "$asset_id" ] && gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" >/dev/null || true
-              done <<< "$ASSET_IDS"
-            fi
-
-            gh release upload latest dist/JARVIS-Phone-latest.apk \
-              --repo "${GITHUB_REPOSITORY}" \
-              --clobber
-
-            gh release edit latest \
-              --repo "${GITHUB_REPOSITORY}" \
-              --title "JARVIS Phone — Latest Release (${VERSION_NAME:-latest})" \
-              --notes-file dist/RELEASE_NOTES.md \
-              --draft=false \
-              --prerelease=false \
-              --latest
-
-            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
-              -f target_commitish="$GITHUB_SHA" \
-              -f make_latest="true" >/dev/null || true
-          else
-            gh release create latest dist/JARVIS-Phone-latest.apk \
-              --repo "${GITHUB_REPOSITORY}" \
-              --target "$GITHUB_SHA" \
-              --title "JARVIS Phone — Latest Release (${VERSION_NAME:-latest})" \
-              --notes-file dist/RELEASE_NOTES.md \
-              --latest
-
-            RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/latest" --jq '.id')
             gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
               -f make_latest="true" >/dev/null || true
           fi
 
-          # 4. Verify /releases/latest points to tag 'latest' AND serves the exact newly uploaded APK size
+          # 4. Verify /releases/latest points to tag 'latest', commit GITHUB_SHA, and exact newly built APK size
           VERIFIED="false"
-          for attempt in 1 2 3 4; do
+          for attempt in 1 2 3 4 5; do
             LATEST_TAG=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name // ""' || true)
+            LATEST_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/latest" --jq '.object.sha // ""' || true)
             ASSET_SIZE=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" \
               --jq '.assets[] | select(.name == "JARVIS-Phone-latest.apk") | .size // 0' || true)
-            if [ "$LATEST_TAG" = "latest" ] && [ "${ASSET_SIZE:-0}" = "${APK_BYTES}" ]; then
+            if [ "$LATEST_TAG" = "latest" ] && [ "$LATEST_SHA" = "$GITHUB_SHA" ] && [ "${ASSET_SIZE:-0}" = "${APK_BYTES}" ]; then
               VERIFIED="true"
               break
             fi
@@ -398,10 +376,10 @@ jobs:
           done
 
           if [ "$VERIFIED" != "true" ]; then
-            echo "ERROR: Latest release verification failed (expected tag=latest, size=${APK_BYTES}; got tag=${LATEST_TAG:-none}, size=${ASSET_SIZE:-0})"
+            echo "ERROR: Latest release verification failed (expected tag=latest, sha=${GITHUB_SHA}, size=${APK_BYTES}; got tag=${LATEST_TAG:-none}, sha=${LATEST_SHA:-none}, size=${ASSET_SIZE:-0})"
             exit 1
           fi
-          echo "Verified live release at https://github.com/${GITHUB_REPOSITORY}/releases/latest (size=${APK_BYTES} bytes)"
+          echo "Verified fresh Latest Release at https://github.com/${GITHUB_REPOSITORY}/releases/latest (version=${VERSION_NAME:-latest}, size=${APK_BYTES} bytes)"
 
       - name: Write Build Summary
         shell: bash

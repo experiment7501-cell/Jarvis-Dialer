@@ -5,7 +5,7 @@ All notable changes to **JARVIS Phone** (`com.rupam.jarvis.phone`) are documente
 ## [2.5] — Rolling GitHub Release Fix, Caller ID Accuracy & Native In-Call UI
 
 ### Release & CI/CD Fixes
-- **Fixed Rolling `latest` GitHub Release Updates**: Updated `.github/workflows/build-apk.yml` so every branch push (not only restricted default branches) compiles, signs, deletes stale release assets, replaces `JARVIS-Phone-latest.apk`, updates the `latest` tag safely even if annotated, enforces `make_latest: "true"` via the GitHub Releases API, and verifies both `/releases/latest` tag and exact APK byte size.
+- **Fixed Rolling `latest` GitHub Release Updates**: Updated `.github/workflows/build-apk.yml` to cleanly recreate the `latest` GitHub Release on every branch push (refreshing `published_at` to "just now" and updating the version title immediately), verify the `latest` tag SHA and exact APK byte size, and truthfully report keystore persistence in release notes.
 - **Fixed In-Place APK Updates & Keystore Signing**: Added monotonically increasing `autoVersionCode` (`2.5.<code>`) in `app/build.gradle.kts`, unified `debug.keystore` -> `my-upload-key.jks` import and custom secret alias normalization (`upload`), and verified every output APK with `apksigner`.
 - **Fixed Git Push Blocker**: Updated `.gitignore` to exclude nested `build/`, `app/build/`, `.build-outputs/`, and `.aistudio/` artifacts so large local build outputs do not block GitHub pushes.
 
