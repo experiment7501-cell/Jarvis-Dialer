@@ -4,8 +4,6 @@ on:
   push:
     branches:
       - '**'
-    tags-ignore:
-      - '**'
   pull_request:
     branches:
       - main
@@ -328,24 +326,23 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 1. Remove any stale draft releases tied to tag 'latest'
-          DRAFT_IDS=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-            --jq '.[] | select(.draft == true and .tag_name == "latest") | .id' || true)
-          if [ -n "$DRAFT_IDS" ]; then
-            while IFS= read -r draft_id; do
-              [ -n "$draft_id" ] && gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${draft_id}" >/dev/null || true
-            done <<< "$DRAFT_IDS"
+          # 1. Delete ALL existing releases (published, draft, or prerelease) with tag 'latest'
+          EXISTING_IDS=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == "latest") | .id' || true)
+          if [ -n "$EXISTING_IDS" ]; then
+            while IFS= read -r rel_id; do
+              [ -n "$rel_id" ] && gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${rel_id}" >/dev/null || true
+            done <<< "$EXISTING_IDS"
           fi
 
-          # 2. Delete previous 'latest' release and tag so GitHub refreshes published_at to "just now"
-          if gh release view latest --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release delete latest \
-              --repo "${GITHUB_REPOSITORY}" \
-              --yes \
-              --cleanup-tag || true
-          fi
+          # 2. Delete the previous 'latest' git tag and wait until GitHub confirms removal
           gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" >/dev/null 2>&1 || true
-          sleep 2
+          for wait_i in 1 2 3 4 5; do
+            if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/latest" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
 
           # 3. Create a brand-new 'latest' release targeting GITHUB_SHA with the single fresh APK
           gh release create latest dist/JARVIS-Phone-latest.apk \
@@ -361,11 +358,11 @@ jobs:
               -f make_latest="true" >/dev/null || true
           fi
 
-          # 4. Verify /releases/latest points to tag 'latest', commit GITHUB_SHA, and exact newly built APK size
+          # 4. Verify /releases/latest points to tag 'latest', dereferenced commit GITHUB_SHA, and exact APK size
           VERIFIED="false"
           for attempt in 1 2 3 4 5; do
             LATEST_TAG=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name // ""' || true)
-            LATEST_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/latest" --jq '.object.sha // ""' || true)
+            LATEST_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/commits/latest" --jq '.sha // ""' || true)
             ASSET_SIZE=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" \
               --jq '.assets[] | select(.name == "JARVIS-Phone-latest.apk") | .size // 0' || true)
             if [ "$LATEST_TAG" = "latest" ] && [ "$LATEST_SHA" = "$GITHUB_SHA" ] && [ "${ASSET_SIZE:-0}" = "${APK_BYTES}" ]; then
