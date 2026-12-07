@@ -11,8 +11,11 @@
 .DS_Store
 /build
 /captures
+/dist
 .externalNativeBuild
 .cxx
 local.properties
 .env
 debug.keystore
+my-upload-key.jks
+*.jks

@@ -1,0 +1,35 @@
+name: Feature Request
+description: Suggest a dialer enhancement, call feature, or JARVIS Voice Bridge improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Feature Description
+      description: What capability or improvement would you like to see in JARVIS Phone?
+      placeholder: Describe the feature and how it improves daily calling or JARVIS integration...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: App Area
+      options:
+        - Dialer & T9 Keypad
+        - In-Call Screen & Audio Routing
+        - Contacts & Recents
+        - Call Recording & Vault
+        - Settings & Themes
+        - JARVIS Voice Bridge (AIDL)
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Additional Context
+      description: Any UI references, behavior details, or edge cases to consider.
+    validations:
+      required: false

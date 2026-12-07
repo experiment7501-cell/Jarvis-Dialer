@@ -1,0 +1,58 @@
+name: Bug Report
+description: Report a crash, call handling issue, recording bug, or UI glitch in JARVIS Phone
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue with **JARVIS Phone**. Please include your device details so we can reproduce and fix it quickly.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the unexpected behavior clearly.
+      placeholder: Describe what went wrong and what you expected instead...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Exact steps to trigger the issue.
+      placeholder: |
+        1. Open JARVIS Phone
+        2. Tap ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: input
+    id: device
+    attributes:
+      label: Phone Model & Android Version
+      placeholder: "e.g., Pixel 8 / Motorola Edge 50 / Samsung S24 — Android 15"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: sim_setup
+    attributes:
+      label: SIM Configuration
+      options:
+        - Single SIM
+        - Dual SIM / eSIM
+        - Wi-Fi Only (No SIM)
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Environment Checklist
+      options:
+        - label: JARVIS Phone is set as the Default Phone App
+        - label: Tested on the latest JARVIS-Phone-latest.apk release
+        - label: JARVIS AI Assistant app is installed and paired
