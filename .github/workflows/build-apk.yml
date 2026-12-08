@@ -142,8 +142,8 @@ jobs:
             RESOLVED_KEY_PASSWORD="${SECRET_KEY_PASSWORD:-${RESOLVED_STORE_PASSWORD}}"
 
             # Normalize custom secret keystore alias to 'upload' if needed
-            if ! keytool -list -keystore my-upload-key.jks -storepass "${RESOLVED_STORE_PASSWORD}" -alias upload >/dev/null 2>&1; then
-              EXISTING_ALIAS=$(keytool -list -keystore my-upload-key.jks -storepass "${RESOLVED_STORE_PASSWORD}" 2>/dev/null \
+            if ! keytool -J-Duser.language=en -list -keystore my-upload-key.jks -storepass "${RESOLVED_STORE_PASSWORD}" -alias upload >/dev/null 2>&1; then
+              EXISTING_ALIAS=$(keytool -J-Duser.language=en -list -keystore my-upload-key.jks -storepass "${RESOLVED_STORE_PASSWORD}" 2>/dev/null \
                 | awk -F',' '/PrivateKeyEntry/ {print $1; exit}' | xargs || true)
               if [ -n "$EXISTING_ALIAS" ] && [ "$EXISTING_ALIAS" != "upload" ]; then
                 keytool -changealias \
@@ -157,7 +157,7 @@ jobs:
             SIGNING_MODE="Repository Release Keystore"
           else
             rm -f my-upload-key.jks
-            SRC_ALIAS=$(keytool -list -keystore debug.keystore -storepass android 2>/dev/null \
+            SRC_ALIAS=$(keytool -J-Duser.language=en -list -keystore debug.keystore -storepass android 2>/dev/null \
               | awk -F',' '/PrivateKeyEntry/ {print $1; exit}' | xargs || true)
             SRC_ALIAS="${SRC_ALIAS:-androiddebugkey}"
 
@@ -212,7 +212,9 @@ jobs:
           STORE_PASSWORD: ${{ env.RESOLVED_STORE_PASSWORD }}
           KEY_PASSWORD: ${{ env.RESOLVED_KEY_PASSWORD }}
         run: |
-          gradle :app:testDebugUnitTest --tests com.example.ExampleUnitTest \
+          gradle :app:testDebugUnitTest \
+            --tests com.example.ExampleUnitTest \
+            --tests com.example.Phase3CompanionTest \
             --no-daemon \
             --no-configuration-cache \
             -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8" \
@@ -250,16 +252,23 @@ jobs:
           mkdir -p dist
           cp "$APK_SOURCE" dist/JARVIS-Phone-latest.apk
 
-          # Verify APK signature with apksigner so broken/unsigned APKs are never published
+          # Verify APK signature (v2+) and package metadata so broken/unsigned APKs are never published
           APKSIGNER="${ANDROID_SDK_ROOT}/build-tools/36.0.0/apksigner"
           if [ ! -x "$APKSIGNER" ]; then
             APKSIGNER=$(find "${ANDROID_SDK_ROOT}/build-tools" -name apksigner -type f -perm /111 2>/dev/null | sort -r | head -n 1 || true)
           fi
           CERT_SHA256="Verified"
           if [ -n "$APKSIGNER" ]; then
-            SIGNER_OUT=$("$APKSIGNER" verify --print-certs dist/JARVIS-Phone-latest.apk)
+            SIGNER_OUT=$("$APKSIGNER" verify --verbose --print-certs dist/JARVIS-Phone-latest.apk)
             echo "$SIGNER_OUT"
-            CERT_SHA256=$(printf '%s\n' "$SIGNER_OUT" | awk '/SHA-256 digest:/ {print $NF; exit}' || echo "Verified")
+            CERT_SHA256=$(printf '%s\n' "$SIGNER_OUT" | awk '/Signer #1 certificate SHA-256 digest:/ {print $NF; exit}' || true)
+            if [ -z "$CERT_SHA256" ]; then
+              CERT_SHA256=$(printf '%s\n' "$SIGNER_OUT" | awk '/SHA-256 digest:/ {print $NF; exit}' || echo "Verified")
+            fi
+          fi
+          AAPT2="${ANDROID_SDK_ROOT}/build-tools/36.0.0/aapt2"
+          if [ -x "$AAPT2" ]; then
+            "$AAPT2" dump badging dist/JARVIS-Phone-latest.apk | head -n 3
           fi
 
           VERSION_NAME="latest"

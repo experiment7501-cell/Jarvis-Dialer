@@ -16,9 +16,20 @@ android {
     applicationId = "com.rupam.jarvis.phone"
     minSdk = 24
     targetSdk = 36
-    val autoVersionCode = ((System.currentTimeMillis() / 10_000L) - 170_000_000L).toInt().coerceAtLeast(2)
+    val tenSecTicks = ((System.currentTimeMillis() / 10_000L) - 170_000_000L).coerceAtLeast(1L)
+    val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toLongOrNull() ?: 0L
+    val ciRunAttempt = System.getenv("GITHUB_RUN_ATTEMPT")?.toLongOrNull() ?: 1L
+    val autoVersionCode = if (ciRunNumber > 0L) {
+      // GitHub Releases: strictly monotonic above every prior AI Studio & legacy build regardless of runner clock
+      (50_000_000L + (ciRunNumber * 10L) + (ciRunAttempt - 1L).coerceAtLeast(0L))
+        .coerceAtMost(2_000_000_000L)
+        .toInt()
+    } else {
+      // Local / AI Studio builds: guaranteed above legacy ~9.67M builds
+      (20_000_000L + tenSecTicks.coerceAtMost(19_999_999L)).toInt()
+    }
     versionCode = autoVersionCode
-    versionName = "2.5.$autoVersionCode"
+    versionName = "3.0.$autoVersionCode"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

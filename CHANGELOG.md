@@ -2,6 +2,23 @@
 
 All notable changes to **JARVIS Phone** (`com.rupam.jarvis.phone`) are documented in this file.
 
+## [3.0] — Phase 3 Companion Upgrade, In-Place APK Update & Dual-Track Vault
+
+### Telephony, In-Call & Zero Ghost-Call Architecture
+- **Eliminated Ghost Calls via Triple-Guard Teardown**: Implemented deterministic `CallSessionRegistry` with atomic state machine, UUID + identityHash call tracking, dual AIDL + Broadcast disconnect broadcasts, and a 2-second Active-Call Reconciliation Watchdog.
+- **Instant Manual Takeover (<150ms)**: Added 1-Tap Take Over button in `NativeInCallActivity` that signals JARVIS AI (`AI_TAKEOVER`), drops speakerphone safely, and restores the user's preferred route (Bluetooth/Earpiece).
+- **Single-Owner Audio Hardware Protection**: Resolved MediaTek and HAL audio contention by preventing concurrent `AudioRecord` instances while `FULL_AI_ASSISTANT` owns active calls.
+
+### Dual-Vault & Crash-Safe 16kHz WAV Engine
+- **Crash-Safe Buffered WAV Recording**: Direct calls record in 16kHz 16-bit mono PCM WAV with incremental header finalization that survives abrupt OS process terminations.
+- **Non-Destructive Dual-Vault Mirroring**: Seamlessly mirrors JARVIS AI assistant recordings into the local vault with full backward playback compatibility for legacy `.m4a` files.
+- **Lifecycle-Safe Playback Controller**: Audio focus ducking, speed toggles (0.75x–2.0x), ±10s seeking, and audio route selection directly within the Recordings Vault.
+
+### In-Place Update & CI/CD Fixes
+- **Fixed In-Place App Update Block (`INSTALL_FAILED_VERSION_DOWNGRADE`)**: Replaced clock-sensitive versionCode with monotonic versioning (`50,000,000+` in CI, `20,000,000+` local), ensuring releases always exceed previous installed versions.
+- **Unified Release Keystore Signing**: Ensured GitHub Actions workflow uses the persistent repository certificate (`debug.keystore` / `debug.keystore.base64`) unless custom `KEYSTORE_BASE64` is configured, preventing signature mismatch conflicts (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`).
+- **Comprehensive Companion Unit Tests**: Integrated both `ExampleUnitTest` and `Phase3CompanionTest` into CI verification.
+
 ## [2.5] — Rolling GitHub Release Fix, Caller ID Accuracy & Native In-Call UI
 
 ### Release & CI/CD Fixes
