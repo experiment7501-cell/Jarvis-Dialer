@@ -2,11 +2,6 @@ package com.rupam.jarvis.phone.ui
 
 import android.content.Context
 import android.content.Intent
-import android.media.AudioAttributes
-import android.media.AudioManager
-import android.media.MediaPlayer
-import android.media.PlaybackParams
-import android.os.Build
 import android.widget.Toast
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -18,6 +13,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,9 +26,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
-import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -41,19 +37,24 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.SimCard
+import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,13 +70,17 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.theme.JarvisTheme
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.PlusJakartaSansFamily
 import com.rupam.jarvis.phone.CallRecorderEngine
 import com.rupam.jarvis.phone.data.CallRecordingEntity
+import com.rupam.jarvis.phone.data.JarvisVaultSyncManager
+import com.rupam.jarvis.phone.data.RecordingIntegrityStatus
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -84,10 +89,10 @@ import kotlin.math.PI
 import kotlin.math.sin
 
 /**
- * Production Audio Recordings Vault Tab:
- * - Zero fake/seeded recordings and zero synthetic sine-wave fallback
- * - Extracts genuine acoustic peak amplitudes directly from each M4A/WAV file on disk
- * - Full hardware MediaPlayer deck: Play/Pause, -10s/+10s, 1x/1.5x/2x speed, Speaker/Earpiece, Share, Delete
+ * Production Dual-Vault Screen (`All` | `JARVIS` | `Direct`):
+ * - Non-destructive bidirectional sync + WAV header auto-repair
+ * - Dedicated `VaultPlaybackController` (AudioFocus, 1x/1.5x/2x, -10s/+10s, Earpiece/Speaker)
+ * - Genuine acoustic peak waveforms, SIM slot & integrity diagnostic badges, Share & Delete Confirmation
  */
 @Composable
 fun RecordingsVaultScreen(
@@ -98,103 +103,31 @@ fun RecordingsVaultScreen(
 ) {
     val context = LocalContext.current
     val palette = JarvisTheme.colors
+    val scope = rememberCoroutineScope()
+    val diagnostics by JarvisVaultSyncManager.diagnostics.collectAsStateWithLifecycle()
+    val isRepairing by JarvisVaultSyncManager.isRepairing.collectAsStateWithLifecycle()
+
+    val controller = remember { VaultPlaybackController(context) }
     var filterMode by remember { mutableStateOf("ALL") }
-
-    var activeRecording by remember(recordings, initialSelectedRecordingId) {
-        mutableStateOf(
-            recordings.find { it.id == initialSelectedRecordingId } ?: recordings.firstOrNull()
-        )
-    }
-
-    var isPlaying by remember { mutableStateOf(false) }
-    var currentPosMs by remember { mutableIntStateOf(0) }
-    var totalDurationMs by remember { mutableIntStateOf(0) }
-    var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
-    var useSpeakerOutput by remember { mutableStateOf(true) }
-    var playbackError by remember { mutableStateOf<String?>(null) }
     var waveformPeaks by remember { mutableStateOf(List(44) { 0.16f }) }
+    var pendingDeleteRecording by remember { mutableStateOf<CallRecordingEntity?>(null) }
 
-    val mediaPlayerRef = remember { mutableStateOf<MediaPlayer?>(null) }
-
-    fun releasePlayer() {
-        try {
-            mediaPlayerRef.value?.stop()
-        } catch (_: Exception) {}
-        try {
-            mediaPlayerRef.value?.release()
-        } catch (_: Exception) {}
-        mediaPlayerRef.value = null
-        isPlaying = false
+    LaunchedEffect(recordings, initialSelectedRecordingId) {
+        val target = recordings.find { it.id == initialSelectedRecordingId } ?: recordings.firstOrNull()
+        controller.setInitialSelectionIfNone(target)
     }
 
-    fun seekToFraction(fraction: Float) {
-        val clamped = fraction.coerceIn(0f, 1f)
-        val targetMs = (totalDurationMs * clamped).toInt()
-        currentPosMs = targetMs
-        try {
-            mediaPlayerRef.value?.seekTo(targetMs)
-        } catch (_: Exception) {}
-    }
-
-    fun startOrLoadRecording(rec: CallRecordingEntity, autoPlay: Boolean) {
-        releasePlayer()
-        activeRecording = rec
-        playbackError = null
-        val file = File(rec.filePath)
-        if (!file.exists() || file.length() <= 64L) {
-            playbackError = "Audio file is no longer available on device storage."
-            totalDurationMs = rec.durationSec * 1000
-            currentPosMs = 0
-            return
-        }
-
-        totalDurationMs = (rec.durationSec.coerceAtLeast(1)) * 1000
-        currentPosMs = 0
-
-        try {
-            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            if (audioManager != null) {
-                @Suppress("DEPRECATION")
-                audioManager.isSpeakerphoneOn = useSpeakerOutput
+    LaunchedEffect(initialSelectedRecordingId) {
+        if (initialSelectedRecordingId != null) {
+            recordings.find { it.id == initialSelectedRecordingId }?.let { rec ->
+                controller.loadAndPlay(rec, autoPlay = true)
             }
-
-            val mp = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(
-                            if (useSpeakerOutput) AudioAttributes.USAGE_MEDIA
-                            else AudioAttributes.USAGE_VOICE_COMMUNICATION
-                        )
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                setDataSource(file.absolutePath)
-                prepare()
-                totalDurationMs = duration.coerceAtLeast(1000)
-                setOnCompletionListener {
-                    isPlaying = false
-                    currentPosMs = 0
-                }
-            }
-            mediaPlayerRef.value = mp
-            if (autoPlay) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    try {
-                        mp.playbackParams = PlaybackParams().setSpeed(playbackSpeed)
-                    } catch (_: Exception) {}
-                }
-                mp.start()
-                isPlaying = true
-            }
-        } catch (e: Exception) {
-            playbackError = "Unable to decode audio recording (${e.localizedMessage ?: "codec error"})."
-            isPlaying = false
         }
     }
 
-    // Load genuine acoustic amplitude envelope from disk whenever activeRecording changes
-    LaunchedEffect(activeRecording?.filePath) {
-        val path = activeRecording?.filePath
+    LaunchedEffect(controller.activeRecording?.filePath, controller.activeRecording?.localMirrorPath) {
+        val rec = controller.activeRecording
+        val path = rec?.localMirrorPath ?: rec?.filePath
         waveformPeaks = if (path != null) {
             CallRecorderEngine.extractRealWaveformPeaks(File(path), barCount = 44)
         } else {
@@ -202,33 +135,19 @@ fun RecordingsVaultScreen(
         }
     }
 
-    LaunchedEffect(initialSelectedRecordingId) {
-        if (initialSelectedRecordingId != null) {
-            recordings.find { it.id == initialSelectedRecordingId }?.let { rec ->
-                startOrLoadRecording(rec, autoPlay = true)
-            }
-        }
-    }
-
-    LaunchedEffect(isPlaying) {
-        while (isActive && isPlaying) {
+    LaunchedEffect(controller.isPlaying) {
+        while (isActive && controller.isPlaying) {
             delay(120L)
-            val mp = mediaPlayerRef.value ?: break
-            try {
-                if (mp.isPlaying) {
-                    currentPosMs = mp.currentPosition
-                } else {
-                    isPlaying = false
-                }
-            } catch (_: Exception) {
-                isPlaying = false
-            }
+            controller.pollPosition()
         }
     }
 
     DisposableEffect(Unit) {
-        onDispose { releasePlayer() }
+        onDispose { controller.release() }
     }
+
+    val jarvisCount = remember(recordings) { recordings.count { it.isJarvisSource } }
+    val directCount = remember(recordings) { recordings.count { !it.isJarvisSource } }
 
     val filteredRecordings = remember(recordings, globalSearchQuery, filterMode) {
         recordings.filter { rec ->
@@ -236,8 +155,8 @@ fun RecordingsVaultScreen(
                 rec.callerName.contains(globalSearchQuery, ignoreCase = true) ||
                 rec.phoneNumber.contains(globalSearchQuery, ignoreCase = true)
             val matchesFilter = when (filterMode) {
-                "AI" -> rec.aiHandled
-                "HUMAN" -> !rec.aiHandled
+                "JARVIS" -> rec.isJarvisSource
+                "DIRECT" -> !rec.isJarvisSource
                 else -> true
             }
             matchesSearch && matchesFilter
@@ -256,12 +175,12 @@ fun RecordingsVaultScreen(
                     .fillMaxWidth()
                     .padding(top = 12.dp),
                 cornerRadius = 26.dp,
-                contentPadding = PaddingValues(28.dp)
+                contentPadding = PaddingValues(26.dp)
             ) {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Mic,
@@ -277,11 +196,23 @@ fun RecordingsVaultScreen(
                         color = palette.textPrimary
                     )
                     Text(
-                        text = "Real call recordings captured via the Record button or auto-record rules will appear here with acoustic waveforms.",
+                        text = "Direct 16kHz WAV recordings and mirrored JARVIS AI call audio will appear here in persistent storage.",
                         fontFamily = PlusJakartaSansFamily,
                         fontSize = 13.sp,
                         color = palette.textSecondary,
                         textAlign = TextAlign.Center
+                    )
+                    TactileClayPillButton(
+                        text = if (isRepairing) "Syncing Vault..." else "Sync JARVIS & Scan Storage",
+                        icon = Icons.Rounded.Sync,
+                        containerColor = palette.tealSoft,
+                        contentColor = palette.tealDark,
+                        onClick = {
+                            if (!isRepairing) {
+                                scope.launch { JarvisVaultSyncManager.repairAndResyncVault(context) }
+                            }
+                        },
+                        testTag = "vault_sync_empty_button"
                     )
                 }
             }
@@ -295,11 +226,41 @@ fun RecordingsVaultScreen(
             .padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Sync & Integrity Bar
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = diagnostics.lastSyncMessage,
+                fontFamily = PlusJakartaSansFamily,
+                fontSize = 11.5.sp,
+                color = palette.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp)
+            )
+            ClayBadgePill(
+                text = if (isRepairing) "Syncing..." else "Sync Vault",
+                icon = Icons.Rounded.Sync,
+                backgroundColor = palette.tealSoft,
+                textColor = palette.tealDark,
+                modifier = Modifier
+                    .testTag("vault_sync_repair_button")
+                    .clickable(enabled = !isRepairing) {
+                        scope.launch { JarvisVaultSyncManager.repairAndResyncVault(context) }
+                    }
+            )
+        }
+
         // Sculpted 3D Clay Audio Deck with Real Waveform Scrubber
-        val currentRec = activeRecording
+        val currentRec = controller.activeRecording
         if (currentRec != null) {
-            val progressFraction = if (totalDurationMs > 0) {
-                (currentPosMs.toFloat() / totalDurationMs).coerceIn(0f, 1f)
+            val progressFraction = if (controller.totalDurationMs > 0) {
+                (controller.currentPosMs.toFloat() / controller.totalDurationMs).coerceIn(0f, 1f)
             } else 0f
 
             SculptedClayCard(
@@ -324,7 +285,7 @@ fun RecordingsVaultScreen(
                             AvatarClayMedallion(
                                 name = currentRec.callerName,
                                 size = 44.dp,
-                                accentColor = if (currentRec.aiHandled) palette.terracotta else palette.emerald
+                                accentColor = if (currentRec.isJarvisSource) palette.teal else palette.emerald
                             )
                             Column {
                                 Text(
@@ -337,27 +298,29 @@ fun RecordingsVaultScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "${currentRec.phoneNumber} • ${currentRec.format}",
+                                    text = "${currentRec.phoneNumber} • SIM ${currentRec.simSlot} • ${currentRec.format}",
                                     fontFamily = JetBrainsMonoFamily,
                                     fontSize = 11.5.sp,
-                                    color = palette.textSecondary
+                                    color = palette.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
 
-                        if (currentRec.aiHandled) {
+                        if (currentRec.isJarvisSource) {
                             ClayBadgePill(
                                 text = "JARVIS",
                                 icon = Icons.Rounded.RecordVoiceOver,
-                                backgroundColor = palette.terracottaSoft,
-                                textColor = palette.terracottaDark
+                                backgroundColor = palette.tealSoft,
+                                textColor = palette.tealDark
                             )
                         }
                     }
 
-                    if (!playbackError.isNullOrBlank()) {
+                    if (!controller.playbackError.isNullOrBlank()) {
                         Text(
-                            text = playbackError.orEmpty(),
+                            text = controller.playbackError.orEmpty(),
                             fontFamily = PlusJakartaSansFamily,
                             fontSize = 12.sp,
                             color = palette.terracottaDark
@@ -375,8 +338,9 @@ fun RecordingsVaultScreen(
                             RealAudioWaveformScrubber(
                                 amplitudes = waveformPeaks,
                                 progress = progressFraction,
-                                isPlaying = isPlaying,
-                                onSeek = { seekToFraction(it) },
+                                isPlaying = controller.isPlaying,
+                                activeBarColor = if (currentRec.isJarvisSource) palette.teal else palette.terracotta,
+                                onSeek = { controller.seekToFraction(it) },
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(48.dp)
@@ -387,15 +351,16 @@ fun RecordingsVaultScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text(
-                                    text = formatDurationSeconds(currentPosMs / 1000),
+                                    text = formatDurationSeconds(controller.currentPosMs / 1000),
                                     fontFamily = JetBrainsMonoFamily,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 11.5.sp,
-                                    color = palette.terracottaDark
+                                    color = if (currentRec.isJarvisSource) palette.tealDark else palette.terracottaDark
                                 )
                                 Text(
                                     text = formatDurationSeconds(
-                                        (if (totalDurationMs > 0) totalDurationMs / 1000 else currentRec.durationSec)
+                                        if (controller.totalDurationMs > 0) controller.totalDurationMs / 1000
+                                        else currentRec.durationSec
                                     ),
                                     fontFamily = JetBrainsMonoFamily,
                                     fontSize = 11.5.sp,
@@ -412,25 +377,12 @@ fun RecordingsVaultScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         ClayBadgePill(
-                            text = "${playbackSpeed}x",
+                            text = "${controller.playbackSpeed}x",
                             backgroundColor = palette.recessed,
                             textColor = palette.textPrimary,
                             modifier = Modifier
                                 .testTag("player_speed_toggle")
-                                .clickable {
-                                    val nextSpeed = when (playbackSpeed) {
-                                        1.0f -> 1.5f
-                                        1.5f -> 2.0f
-                                        else -> 1.0f
-                                    }
-                                    playbackSpeed = nextSpeed
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                                        try {
-                                            mediaPlayerRef.value?.playbackParams =
-                                                PlaybackParams().setSpeed(nextSpeed)
-                                        } catch (_: Exception) {}
-                                    }
-                                }
+                                .clickable { controller.cyclePlaybackSpeed() }
                         )
 
                         Row(
@@ -438,13 +390,7 @@ fun RecordingsVaultScreen(
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             IconButton(
-                                onClick = {
-                                    val next = (currentPosMs - 10_000).coerceAtLeast(0)
-                                    currentPosMs = next
-                                    try {
-                                        mediaPlayerRef.value?.seekTo(next)
-                                    } catch (_: Exception) {}
-                                },
+                                onClick = { controller.seekRelativeMs(-10_000) },
                                 modifier = Modifier.testTag("player_rewind_10s")
                             ) {
                                 Icon(
@@ -455,42 +401,18 @@ fun RecordingsVaultScreen(
                             }
 
                             CeramicCircleActionButton(
-                                icon = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                contentDescription = if (isPlaying) "Pause Audio" else "Play Audio",
+                                icon = if (controller.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = if (controller.isPlaying) "Pause Audio" else "Play Audio",
                                 size = 54.dp,
-                                containerColor = palette.terracotta,
+                                containerColor = if (currentRec.isJarvisSource) palette.teal else palette.terracotta,
                                 contentColor = palette.onAccent,
-                                borderColor = palette.terracottaDark,
-                                onClick = {
-                                    if (isPlaying) {
-                                        try {
-                                            mediaPlayerRef.value?.pause()
-                                        } catch (_: Exception) {}
-                                        isPlaying = false
-                                    } else {
-                                        if (mediaPlayerRef.value == null || activeRecording?.id != currentRec.id) {
-                                            startOrLoadRecording(currentRec, autoPlay = true)
-                                        } else {
-                                            try {
-                                                mediaPlayerRef.value?.start()
-                                                isPlaying = true
-                                            } catch (_: Exception) {
-                                                startOrLoadRecording(currentRec, autoPlay = true)
-                                            }
-                                        }
-                                    }
-                                },
+                                borderColor = if (currentRec.isJarvisSource) palette.tealDark else palette.terracottaDark,
+                                onClick = { controller.togglePlayPause(currentRec) },
                                 testTag = "player_play_pause_button"
                             )
 
                             IconButton(
-                                onClick = {
-                                    val next = (currentPosMs + 10_000).coerceAtMost(totalDurationMs)
-                                    currentPosMs = next
-                                    try {
-                                        mediaPlayerRef.value?.seekTo(next)
-                                    } catch (_: Exception) {}
-                                },
+                                onClick = { controller.seekRelativeMs(10_000) },
                                 modifier = Modifier.testTag("player_forward_10s")
                             ) {
                                 Icon(
@@ -502,45 +424,46 @@ fun RecordingsVaultScreen(
                         }
 
                         ClayBadgePill(
-                            text = if (useSpeakerOutput) "Speaker" else "Earpiece",
-                            icon = if (useSpeakerOutput) Icons.AutoMirrored.Rounded.VolumeUp else Icons.Rounded.Hearing,
-                            backgroundColor = if (useSpeakerOutput) palette.emeraldSoft else palette.amberSoft,
-                            textColor = if (useSpeakerOutput) palette.emeraldDark else palette.amberDark,
+                            text = if (controller.useSpeakerOutput) "Speaker" else "Earpiece",
+                            icon = if (controller.useSpeakerOutput) Icons.AutoMirrored.Rounded.VolumeUp else Icons.Rounded.Hearing,
+                            backgroundColor = if (controller.useSpeakerOutput) palette.emeraldSoft else palette.amberSoft,
+                            textColor = if (controller.useSpeakerOutput) palette.emeraldDark else palette.amberDark,
                             modifier = Modifier
                                 .testTag("player_output_route_toggle")
-                                .clickable {
-                                    useSpeakerOutput = !useSpeakerOutput
-                                    val audioManager =
-                                        context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                                    if (audioManager != null) {
-                                        @Suppress("DEPRECATION")
-                                        audioManager.isSpeakerphoneOn = useSpeakerOutput
-                                    }
-                                }
+                                .clickable { controller.toggleOutputRoute() }
                         )
                     }
                 }
             }
         }
 
-        // Filter Strip
+        // Dual-Vault Filter Strip: All (N) | JARVIS (N) | Direct (N)
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             listOf(
                 Triple("ALL", "All (${recordings.size})", null),
-                Triple("AI", "JARVIS", Icons.Rounded.RecordVoiceOver),
-                Triple("HUMAN", "Direct", Icons.Rounded.Person)
+                Triple("JARVIS", "JARVIS ($jarvisCount)", Icons.Rounded.RecordVoiceOver),
+                Triple("DIRECT", "Direct ($directCount)", Icons.Rounded.Person)
             ).forEach { (code, label, icon) ->
                 val selected = filterMode == code
+                val bgColor = when {
+                    selected && code == "JARVIS" -> palette.teal
+                    selected -> palette.terracotta
+                    else -> palette.recessed
+                }
                 ClayBadgePill(
                     text = label,
                     icon = icon,
-                    backgroundColor = if (selected) palette.terracotta else palette.recessed,
+                    backgroundColor = bgColor,
                     textColor = if (selected) palette.onAccent else palette.textPrimary,
-                    modifier = Modifier.clickable { filterMode = code }
+                    modifier = Modifier
+                        .testTag("vault_filter_${code.lowercase()}")
+                        .clickable { filterMode = code }
                 )
             }
         }
@@ -552,32 +475,61 @@ fun RecordingsVaultScreen(
             contentPadding = PaddingValues(bottom = 116.dp)
         ) {
             items(filteredRecordings, key = { it.id }) { rec ->
-                val isSelected = activeRecording?.id == rec.id
+                val isSelected = controller.activeRecording?.id == rec.id
                 RecordingVaultRowCard(
                     recording = rec,
                     isSelected = isSelected,
-                    isPlaying = isSelected && isPlaying,
-                    onPlaySelect = {
-                        if (isSelected && isPlaying) {
-                            try {
-                                mediaPlayerRef.value?.pause()
-                            } catch (_: Exception) {}
-                            isPlaying = false
-                        } else {
-                            startOrLoadRecording(rec, autoPlay = true)
-                        }
-                    },
+                    isPlaying = isSelected && controller.isPlaying,
+                    onPlaySelect = { controller.selectOrTogglePlay(rec) },
                     onShare = { shareRecordingFile(context, rec) },
-                    onDelete = {
-                        if (activeRecording?.id == rec.id) {
-                            releasePlayer()
-                            activeRecording = recordings.firstOrNull { it.id != rec.id }
-                        }
-                        onDeleteRecording(rec)
-                    }
+                    onDelete = { pendingDeleteRecording = rec }
                 )
             }
         }
+    }
+
+    val deleteTarget = pendingDeleteRecording
+    if (deleteTarget != null) {
+        AlertDialog(
+            onDismissRequest = { pendingDeleteRecording = null },
+            containerColor = palette.surface,
+            title = {
+                Text(
+                    text = "Delete recording?",
+                    fontFamily = PlusJakartaSansFamily,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+            },
+            text = {
+                Text(
+                    text = "Permanently delete the ${deleteTarget.format} call recording for ${deleteTarget.callerName} (${formatDurationSeconds(deleteTarget.durationSec)})?",
+                    fontFamily = PlusJakartaSansFamily,
+                    fontSize = 13.5.sp,
+                    color = palette.textSecondary
+                )
+            },
+            confirmButton = {
+                TactileClayPillButton(
+                    text = "Delete",
+                    icon = Icons.Rounded.DeleteOutline,
+                    containerColor = palette.terracotta,
+                    contentColor = palette.onAccent,
+                    onClick = {
+                        pendingDeleteRecording = null
+                        val nextRec = recordings.firstOrNull { it.id != deleteTarget.id }
+                        controller.onRecordingDeleted(deleteTarget, nextRec)
+                        onDeleteRecording(deleteTarget)
+                    },
+                    testTag = "confirm_delete_recording_button"
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteRecording = null }) {
+                    Text("Cancel", color = palette.textSecondary)
+                }
+            }
+        )
     }
 }
 
@@ -586,6 +538,7 @@ private fun RealAudioWaveformScrubber(
     amplitudes: List<Float>,
     progress: Float,
     isPlaying: Boolean,
+    activeBarColor: androidx.compose.ui.graphics.Color,
     onSeek: (Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -642,7 +595,7 @@ private fun RealAudioWaveformScrubber(
             val top = (totalH - barH) / 2f
 
             val barColor = when {
-                i < activeIndex -> palette.terracotta
+                i < activeIndex -> activeBarColor
                 i == activeIndex && isPlaying -> palette.amber
                 else -> palette.textMuted.copy(alpha = 0.44f)
             }
@@ -676,8 +629,16 @@ private fun RecordingVaultRowCard(
             .fillMaxWidth()
             .testTag("recording_item_${recording.id}"),
         cornerRadius = 22.dp,
-        containerColor = if (isSelected) palette.amberSoft.copy(alpha = 0.78f) else palette.surface,
-        borderColor = if (isSelected) palette.amber.copy(alpha = 0.65f) else palette.border.copy(alpha = 0.75f),
+        containerColor = when {
+            isSelected && recording.isJarvisSource -> palette.tealSoft.copy(alpha = 0.72f)
+            isSelected -> palette.amberSoft.copy(alpha = 0.78f)
+            else -> palette.surface
+        },
+        borderColor = when {
+            isSelected && recording.isJarvisSource -> palette.teal.copy(alpha = 0.7f)
+            isSelected -> palette.amber.copy(alpha = 0.65f)
+            else -> palette.border.copy(alpha = 0.75f)
+        },
         onClick = onPlaySelect,
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
     ) {
@@ -695,12 +656,16 @@ private fun RecordingVaultRowCard(
                     icon = if (isPlaying) Icons.Rounded.GraphicEq else Icons.Rounded.PlayArrow,
                     contentDescription = "Play Recording",
                     size = 42.dp,
-                    containerColor = if (isPlaying) palette.terracotta else palette.recessed,
+                    containerColor = when {
+                        isPlaying && recording.isJarvisSource -> palette.teal
+                        isPlaying -> palette.terracotta
+                        else -> palette.recessed
+                    },
                     contentColor = if (isPlaying) palette.onAccent else palette.textPrimary,
                     onClick = onPlaySelect
                 )
 
-                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -712,24 +677,57 @@ private fun RecordingVaultRowCard(
                             fontSize = 14.5.sp,
                             color = palette.textPrimary,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
-                        if (recording.aiHandled) {
+                        if (recording.isJarvisSource) {
                             ClayBadgePill(
                                 text = "JARVIS",
                                 icon = Icons.Rounded.RecordVoiceOver,
-                                backgroundColor = palette.terracottaSoft,
-                                textColor = palette.terracottaDark
+                                backgroundColor = palette.tealSoft,
+                                textColor = palette.tealDark
                             )
                         }
                     }
 
-                    Text(
-                        text = "$dateFormatted • ${formatDurationSeconds(recording.durationSec)} • ${recording.format}",
-                        fontFamily = JetBrainsMonoFamily,
-                        fontSize = 11.5.sp,
-                        color = palette.textSecondary
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "$dateFormatted • ${formatDurationSeconds(recording.durationSec)} • ${recording.format}",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 11.sp,
+                            color = palette.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ClayBadgePill(
+                            text = "SIM ${recording.simSlot.coerceIn(1, 2)}",
+                            icon = Icons.Rounded.SimCard,
+                            backgroundColor = palette.recessed,
+                            textColor = palette.textSecondary
+                        )
+                        if (!recording.hasValidAudio) {
+                            val label = if (recording.integrityStatus == RecordingIntegrityStatus.MISSING_FILE) {
+                                "Missing File"
+                            } else {
+                                "Unreadable / 0s"
+                            }
+                            ClayBadgePill(
+                                text = label,
+                                icon = Icons.Rounded.WarningAmber,
+                                backgroundColor = palette.amberSoft,
+                                textColor = palette.amberDark
+                            )
+                        }
+                    }
                 }
             }
 
@@ -763,7 +761,8 @@ private fun RecordingVaultRowCard(
 
 private fun shareRecordingFile(context: Context, recording: CallRecordingEntity) {
     try {
-        val file = File(recording.filePath)
+        val primary = File(recording.localMirrorPath ?: recording.filePath)
+        val file = if (primary.exists()) primary else File(recording.filePath)
         if (!file.exists() || file.length() <= 64L) {
             Toast.makeText(context, "Recording file not found on device.", Toast.LENGTH_SHORT).show()
             return
@@ -774,7 +773,11 @@ private fun shareRecordingFile(context: Context, recording: CallRecordingEntity)
             file
         )
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = if (recording.format.equals("WAV", ignoreCase = true)) "audio/wav" else "audio/mp4"
+            type = if (recording.format.equals("WAV", ignoreCase = true) || file.extension.equals("wav", ignoreCase = true)) {
+                "audio/wav"
+            } else {
+                "audio/mp4"
+            }
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, "JARVIS Call Recording - ${recording.callerName}")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)

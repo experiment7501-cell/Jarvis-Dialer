@@ -1,5 +1,6 @@
 package com.rupam.jarvis.phone
 
+import android.Manifest
 import android.app.ActivityOptions
 import android.app.Notification
 import android.app.NotificationChannel
@@ -8,6 +9,7 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.telecom.Call
@@ -17,6 +19,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 
 /**
  * Pure, unit-testable snapshot of a Telecom Call used to determine the exact notification state.
@@ -70,7 +73,6 @@ object CallNotificationDecisionEngine {
             return CallNotificationDirective.Dismiss
         }
 
-        // Prioritize ringing call first (incoming / call waiting), then active, then dialing/connecting, then holding
         val primary = liveCalls.firstOrNull { it.state == Call.STATE_RINGING }
             ?: liveCalls.firstOrNull { it.state == Call.STATE_ACTIVE }
             ?: liveCalls.firstOrNull {
@@ -111,10 +113,9 @@ object CallNotificationDecisionEngine {
 
 /**
  * Production Android Telecom `InCallService`.
- * Tracks real `android.telecom.Call` lifecycles via `Call.Callback`, promotes `CallStyle`
- * notifications using `FOREGROUND_SERVICE_TYPE_PHONE_CALL` so Android 14–16 never rejects
- * ongoing call updates, launches `NativeInCallActivity` immediately, and guarantees complete
- * 8-point notification teardown on disconnect.
+ * Uses deterministic call IDs via `TelecomCallCoordinator.getOrCreateCallId`,
+ * maintains clean `Call.Callback` registration/unregistration, triggers the 2s reconciliation
+ * watchdog, and supports Android 14–17 `phoneCall|microphone` foreground promotion.
  */
 class JarvisInCallService : InCallService() {
 
@@ -126,10 +127,6 @@ class JarvisInCallService : InCallService() {
         const val ACTION_NOTIF_DECLINE = "com.rupam.jarvis.phone.ACTION_NOTIF_DECLINE"
         const val ACTION_NOTIF_HANGUP = "com.rupam.jarvis.phone.ACTION_NOTIF_HANGUP"
 
-        /**
-         * Idempotent static helper that stops the foreground service (if bound) and cancels
-         * the call notification directly via `NotificationManager`.
-         */
         fun dismissCallNotification(context: Context) {
             try {
                 TelecomCallCoordinator.activeInCallService?.stopForegroundAndCancelNotification()
@@ -140,20 +137,12 @@ class JarvisInCallService : InCallService() {
             } catch (_: Exception) {}
         }
 
-        /**
-         * Refreshes the active call notification (e.g. when contact name resolves asynchronously
-         * or when switching between human control and JARVIS AI control).
-         */
         fun refreshCallNotification() {
             try {
                 TelecomCallCoordinator.activeInCallService?.syncNotificationWithLiveCalls()
             } catch (_: Exception) {}
         }
 
-        /**
-         * Defensive sweep invoked on app resume or activity teardown: cancels NOTIFICATION_ID
-         * whenever no live Telecom calls exist.
-         */
         fun clearNotificationIfIdle(context: Context) {
             val service = TelecomCallCoordinator.activeInCallService
             val hasLiveServiceCalls = service?.hasAnyLiveCalls() == true
@@ -190,6 +179,10 @@ class JarvisInCallService : InCallService() {
             super.onDetailsChanged(call, details)
             val state = extractCallState(call, details)
             if (state == Call.STATE_DISCONNECTED || state == Call.STATE_DISCONNECTING) {
+                if (state == Call.STATE_DISCONNECTED) {
+                    trackedCalls.remove(call)
+                    TelecomCallCoordinator.onSystemTelecomCallRemoved(applicationContext, call)
+                }
                 syncNotificationWithLiveCalls(
                     excludingCall = if (state == Call.STATE_DISCONNECTED) call else null
                 )
@@ -203,6 +196,7 @@ class JarvisInCallService : InCallService() {
     override fun onCreate() {
         super.onCreate()
         TelecomCallCoordinator.activeInCallService = this
+        JarvisBridgeService.setAppContext(applicationContext)
         DeviceTelephonyController.refresh(applicationContext)
         ensureNotificationChannel()
     }
@@ -221,7 +215,9 @@ class JarvisInCallService : InCallService() {
     }
 
     override fun onCallRemoved(call: Call) {
-        call.unregisterCallback(callCallback)
+        try {
+            call.unregisterCallback(callCallback)
+        } catch (_: Exception) {}
         trackedCalls.remove(call)
         TelecomCallCoordinator.onSystemTelecomCallRemoved(applicationContext, call)
         super.onCallRemoved(call)
@@ -235,6 +231,11 @@ class JarvisInCallService : InCallService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        trackedCalls.forEach {
+            try {
+                it.unregisterCallback(callCallback)
+            } catch (_: Exception) {}
+        }
         trackedCalls.clear()
         stopForegroundAndCancelNotification()
         TelecomCallCoordinator.onInCallServiceUnbound(applicationContext)
@@ -242,12 +243,29 @@ class JarvisInCallService : InCallService() {
     }
 
     override fun onDestroy() {
+        trackedCalls.forEach {
+            try {
+                it.unregisterCallback(callCallback)
+            } catch (_: Exception) {}
+        }
         trackedCalls.clear()
         stopForegroundAndCancelNotification()
         if (TelecomCallCoordinator.activeInCallService === this) {
             TelecomCallCoordinator.activeInCallService = null
         }
         super.onDestroy()
+    }
+
+    fun snapshotLiveSystemCallIds(): Set<String> {
+        val systemCalls = try {
+            calls.orEmpty()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        return systemCalls
+            .filter { CallNotificationDecisionEngine.isLiveCallState(extractCallState(it, it.details)) }
+            .map { TelecomCallCoordinator.getOrCreateCallId(it) }
+            .toSet()
     }
 
     fun hasAnyLiveCalls(): Boolean {
@@ -269,7 +287,7 @@ class JarvisInCallService : InCallService() {
     fun syncNotificationWithLiveCalls(excludingCall: Call? = null) {
         val activeSession = TelecomCallCoordinator.currentCall.value
         val snapshots = collectCurrentCalls(excludingCall).map { call ->
-            val callId = "telecom_${System.identityHashCode(call)}"
+            val callId = TelecomCallCoordinator.getOrCreateCallId(call)
             val state = extractCallState(call, call.details)
             val rawNumber = call.details?.handle?.schemeSpecificPart?.ifBlank { "Private Number" } ?: "Private Number"
             val matchedSession = activeSession?.takeIf {
@@ -478,11 +496,20 @@ class JarvisInCallService : InCallService() {
         val nm = getSystemService(NotificationManager::class.java)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val hasMic = ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                val fgsType = if (hasMic) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+                }
                 ServiceCompat.startForeground(
                     this,
                     NOTIFICATION_ID,
                     callStyleNotification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+                    fgsType
                 )
             } else {
                 startForeground(NOTIFICATION_ID, callStyleNotification)
@@ -506,11 +533,6 @@ class JarvisInCallService : InCallService() {
     }
 }
 
-/**
- * Handles Answer / Decline / Hang Up taps directly from the Android CallStyle notification.
- * Includes a guaranteed zombie-notification escape hatch: if the tapped notification belongs
- * to a call that has already ended, it immediately dismisses the notification.
- */
 class CallNotificationActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val callId = intent.getStringExtra("callId")

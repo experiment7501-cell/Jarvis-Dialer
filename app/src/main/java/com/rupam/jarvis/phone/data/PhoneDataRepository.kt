@@ -13,6 +13,7 @@ import android.provider.CallLog
 import android.provider.ContactsContract
 import androidx.core.content.ContextCompat
 import com.rupam.jarvis.phone.DeviceTelephonyController
+import com.rupam.jarvis.phone.JarvisCallingMode
 import com.rupam.jarvis.phone.RecordingFormat
 import com.rupam.jarvis.phone.RecordingMode
 import kotlinx.coroutines.CoroutineScope
@@ -62,11 +63,12 @@ data class JarvisPhoneSettings(
     val themeMode: JarvisThemeMode = JarvisThemeMode.WARM_COTTON_LIGHT,
     // Call Recording
     val recordingMode: RecordingMode = RecordingMode.AUTO_AI_CALLS,
-    val recordingFormat: RecordingFormat = RecordingFormat.M4A,
+    val recordingFormat: RecordingFormat = RecordingFormat.WAV,
     // JARVIS AI Bridge (Cross-Repo Token Auth)
     val pairingToken: String = "JARVIS_RUPAM_BRIDGE_2026",
     val trustedPackageId: String = "",
     val autoTrustTokenClients: Boolean = true,
+    val jarvisCallingMode: JarvisCallingMode = JarvisCallingMode.FULL_AI_ASSISTANT,
     val autoAnswerEnabled: Boolean = true,
     val autoAnswerDelaySec: Int = 5,
     // Calling Accounts & Dual-SIM (0 = Ask Every Time, 1 = SIM 1, 2 = SIM 2)
@@ -137,6 +139,7 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
             registerSystemObserversIfPermitted()
             syncSystemContactsAndCallLog()
             repairCorruptedCallLogsIfNeeded()
+            JarvisVaultSyncManager.repairAndResyncVault(appContext)
         }
     }
 
@@ -219,7 +222,17 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
     private fun loadSettings(): JarvisPhoneSettings {
         val themeName = prefs.getString("theme_mode", JarvisThemeMode.WARM_COTTON_LIGHT.name)
         val modeName = prefs.getString("recording_mode", RecordingMode.AUTO_AI_CALLS.name)
-        val formatName = prefs.getString("recording_format", RecordingFormat.M4A.name)
+        val migratedWavDefault = prefs.getBoolean("direct_wav_default_v3", false)
+        val formatName = if (!migratedWavDefault) {
+            prefs.edit()
+                .putString("recording_format", RecordingFormat.WAV.name)
+                .putBoolean("direct_wav_default_v3", true)
+                .apply()
+            RecordingFormat.WAV.name
+        } else {
+            prefs.getString("recording_format", RecordingFormat.WAV.name)
+        }
+        val callingModeWire = prefs.getString("jarvis_calling_mode", JarvisCallingMode.FULL_AI_ASSISTANT.wireValue)
         val sortName = prefs.getString("sort_order", ContactSortOrder.FIRST_NAME.name)
         val nameFmt = prefs.getString("name_format", ContactNameFormat.FIRST_NAME_FIRST.name)
         val announceName = prefs.getString("caller_id_announce", CallerIdAnnouncementMode.NEVER.name)
@@ -238,10 +251,11 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
         return JarvisPhoneSettings(
             themeMode = JarvisThemeMode.entries.find { it.name == themeName } ?: JarvisThemeMode.WARM_COTTON_LIGHT,
             recordingMode = RecordingMode.entries.find { it.name == modeName } ?: RecordingMode.AUTO_AI_CALLS,
-            recordingFormat = RecordingFormat.entries.find { it.name == formatName } ?: RecordingFormat.M4A,
+            recordingFormat = RecordingFormat.entries.find { it.name == formatName } ?: RecordingFormat.WAV,
             pairingToken = prefs.getString("pairing_token", "JARVIS_RUPAM_BRIDGE_2026") ?: "JARVIS_RUPAM_BRIDGE_2026",
             trustedPackageId = prefs.getString("trusted_package_id", "").orEmpty(),
             autoTrustTokenClients = prefs.getBoolean("auto_trust_token_clients", true),
+            jarvisCallingMode = JarvisCallingMode.fromWire(callingModeWire),
             autoAnswerEnabled = prefs.getBoolean("auto_answer_enabled", true),
             autoAnswerDelaySec = prefs.getInt("auto_answer_delay_sec", 5),
             defaultSimPreference = prefs.getInt("default_sim_pref", 0),
@@ -277,6 +291,7 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
             putString("pairing_token", next.pairingToken)
             putString("trusted_package_id", next.trustedPackageId)
             putBoolean("auto_trust_token_clients", next.autoTrustTokenClients)
+            putString("jarvis_calling_mode", next.jarvisCallingMode.wireValue)
             putBoolean("auto_answer_enabled", next.autoAnswerEnabled)
             putInt("auto_answer_delay_sec", next.autoAnswerDelaySec)
             putInt("default_sim_pref", next.defaultSimPreference)
@@ -553,9 +568,14 @@ class PhoneDataRepository private constructor(private val appContext: Context) {
         }
     }
 
+    suspend fun repairAndResyncVault(): VaultDiagnosticsReport {
+        return JarvisVaultSyncManager.repairAndResyncVault(appContext)
+    }
+
     suspend fun deleteRecording(recording: CallRecordingEntity) = withContext(Dispatchers.IO) {
         try {
             File(recording.filePath).delete()
+            recording.localMirrorPath?.let { File(it).delete() }
         } catch (_: Exception) {}
         dao.deleteRecordingById(recording.id)
     }

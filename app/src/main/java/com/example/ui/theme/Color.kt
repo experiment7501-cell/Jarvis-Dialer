@@ -6,18 +6,22 @@ import androidx.compose.ui.graphics.Color
 // ============================================================================
 // JARVIS Signature "Warm Cotton & Sculpted 3D Clay" Light Palette (Default)
 // ============================================================================
-val WarmCottonCanvas = Color(0xFFF6F3EE)
-val WarmCottonRecessed = Color(0xFFEFEAE2)
-val WarmCottonDeepWell = Color(0xFFE5DFD4)
+val WarmCottonCanvas = Color(0xFFF6F2EA)
+val WarmCottonRecessed = Color(0xFFFFE5D9)
+val WarmCottonDeepWell = Color(0xFFEDE4D8)
 
-val SculptedClaySurface = Color(0xFFFAF8F5)
+val SculptedClaySurface = Color(0xFFFFFDF9)
 val SculptedClayHighlight = Color(0xFFFFFFFF)
-val SculptedClayShadow = Color(0xFFD2C9BC)
-val SculptedClayBorder = Color(0xFFE8E2D8)
+val SculptedClayShadow = Color(0xFFD5CBBF)
+val SculptedClayBorder = Color(0xFFE7DFD3)
 
-val JarvisTerracotta = Color(0xFFD96B43)
-val JarvisTerracottaDark = Color(0xFFB8522D)
-val JarvisTerracottaSoft = Color(0xFFF9E6DF)
+val JarvisTerracotta = Color(0xFFDF5939)
+val JarvisTerracottaDark = Color(0xFFB54124)
+val JarvisTerracottaSoft = Color(0xFFFFE5D9)
+
+val JarvisTeal = Color(0xFF2F7676)
+val JarvisTealDark = Color(0xFF1E5656)
+val JarvisTealSoft = Color(0xFFE1F0F0)
 
 val JarvisEmerald = Color(0xFF2E8B57)
 val JarvisEmeraldDark = Color(0xFF216B41)
@@ -27,25 +31,29 @@ val JarvisAmber = Color(0xFFE5A93C)
 val JarvisAmberDark = Color(0xFFB77F1A)
 val JarvisAmberSoft = Color(0xFFFDF3DF)
 
-val WarmSlateCharcoal = Color(0xFF23211E)
-val WarmUmberSecondary = Color(0xFF6B655C)
-val WarmTaupeMuted = Color(0xFF9B9387)
+val WarmSlateCharcoal = Color(0xFF1F1812)
+val WarmUmberSecondary = Color(0xFF6B6056)
+val WarmTaupeMuted = Color(0xFF9B8F83)
 
 // ============================================================================
 // JARVIS Adaptive "Warm Obsidian & Sculpted 3D Clay" Dark Palette (OLED)
 // ============================================================================
-val WarmObsidianCanvas = Color(0xFF141210)
-val WarmObsidianRecessed = Color(0xFF1A1715)
-val WarmObsidianDeepWell = Color(0xFF0E0C0B)
+val WarmObsidianCanvas = Color(0xFF191512)
+val WarmObsidianRecessed = Color(0xFF1E1916)
+val WarmObsidianDeepWell = Color(0xFF120F0D)
 
-val DarkClaySurface = Color(0xFF221E1B)
-val DarkClayHighlight = Color(0xFF332E29)
-val DarkClayShadow = Color(0xFF070605)
-val DarkClayBorder = Color(0xFF352F29)
+val DarkClaySurface = Color(0xFF27211C)
+val DarkClayHighlight = Color(0xFF383029)
+val DarkClayShadow = Color(0xFF0A0807)
+val DarkClayBorder = Color(0xFF3A322B)
 
-val DarkTerracotta = Color(0xFFE8825B)
-val DarkTerracottaOnSoft = Color(0xFFFFB296)
-val DarkTerracottaSoft = Color(0xFF3B241C)
+val DarkTerracotta = Color(0xFFEB6F52)
+val DarkTerracottaOnSoft = Color(0xFFFFB4A1)
+val DarkTerracottaSoft = Color(0xFF3F231C)
+
+val DarkTeal = Color(0xFF4CA8A8)
+val DarkTealOnSoft = Color(0xFF8CE0E0)
+val DarkTealSoft = Color(0xFF173434)
 
 val DarkEmerald = Color(0xFF43B073)
 val DarkEmeraldOnSoft = Color(0xFF8BE2AE)
@@ -55,9 +63,9 @@ val DarkAmber = Color(0xFFF0B94D)
 val DarkAmberOnSoft = Color(0xFFF8D283)
 val DarkAmberSoft = Color(0xFF382D18)
 
-val WarmIvoryPrimary = Color(0xFFF4EFE8)
-val WarmStoneSecondary = Color(0xFFB7AEA2)
-val WarmAshMuted = Color(0xFF8A8175)
+val WarmIvoryPrimary = Color(0xFFF5EFE8)
+val WarmStoneSecondary = Color(0xFFBEB4A7)
+val WarmAshMuted = Color(0xFF8E8477)
 
 @Immutable
 data class JarvisClayPalette(
@@ -72,6 +80,9 @@ data class JarvisClayPalette(
     val terracotta: Color,
     val terracottaDark: Color,
     val terracottaSoft: Color,
+    val teal: Color,
+    val tealDark: Color,
+    val tealSoft: Color,
     val emerald: Color,
     val emeraldDark: Color,
     val emeraldSoft: Color,
@@ -96,6 +107,9 @@ val LightJarvisClayPalette = JarvisClayPalette(
     terracotta = JarvisTerracotta,
     terracottaDark = JarvisTerracottaDark,
     terracottaSoft = JarvisTerracottaSoft,
+    teal = JarvisTeal,
+    tealDark = JarvisTealDark,
+    tealSoft = JarvisTealSoft,
     emerald = JarvisEmerald,
     emeraldDark = JarvisEmeraldDark,
     emeraldSoft = JarvisEmeraldSoft,
@@ -120,6 +134,9 @@ val DarkJarvisClayPalette = JarvisClayPalette(
     terracotta = DarkTerracotta,
     terracottaDark = DarkTerracottaOnSoft,
     terracottaSoft = DarkTerracottaSoft,
+    teal = DarkTeal,
+    tealDark = DarkTealOnSoft,
+    tealSoft = DarkTealSoft,
     emerald = DarkEmerald,
     emeraldDark = DarkEmeraldOnSoft,
     emeraldSoft = DarkEmeraldSoft,
@@ -129,5 +146,5 @@ val DarkJarvisClayPalette = JarvisClayPalette(
     textPrimary = WarmIvoryPrimary,
     textSecondary = WarmStoneSecondary,
     textMuted = WarmAshMuted,
-    onAccent = Color(0xFF141210)
+    onAccent = Color(0xFF191512)
 )

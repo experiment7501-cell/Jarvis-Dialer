@@ -5,15 +5,17 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioFormat
-import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaExtractor
+import android.media.MediaMetadataRetriever
 import android.media.MediaRecorder
 import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.rupam.jarvis.phone.data.CallRecordingEntity
 import com.rupam.jarvis.phone.data.JarvisPhoneDatabase
+import com.rupam.jarvis.phone.data.RecordingIntegrityStatus
+import com.rupam.jarvis.phone.data.RecordingSourceTag
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -24,13 +26,16 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -41,9 +46,15 @@ enum class RecordingMode(val label: String) {
 }
 
 enum class RecordingFormat(val extension: String, val mimeType: String) {
-    M4A("m4a", "audio/mp4"),
-    WAV("wav", "audio/wav")
+    WAV("wav", "audio/wav"),
+    M4A("m4a", "audio/mp4")
 }
+
+data class AudioIntegrityProbe(
+    val status: String,
+    val durationSec: Int,
+    val fileSizeBytes: Long
+)
 
 data class ActiveRecordingSession(
     val callId: String,
@@ -51,6 +62,7 @@ data class ActiveRecordingSession(
     val phoneNumber: String,
     val callType: String,
     val aiHandled: Boolean,
+    val simSlot: Int,
     val format: RecordingFormat,
     val audioSourceName: String,
     val file: File,
@@ -60,19 +72,25 @@ data class ActiveRecordingSession(
 
 /**
  * Production Hardware Call Recorder Engine (Zero Synthetic Audio).
- * - M4A mode: Hardware MediaRecorder (MPEG_4 + AAC, 44.1 kHz, 128 kbps)
- * - WAV mode: Hardware AudioRecord capturing true 16-bit 16 kHz Mono PCM with valid RIFF/WAVE header
+ * - Default Direct mode: buffered uncompressed 16-bit 16 kHz Mono PCM `.wav`
+ *   with ~500ms incremental chunk flush + live RIFF/WAVE header synchronization
+ *   so abrupt call drops or OS kills never leave unplayable `00:00` files.
+ * - Legacy M4A mode: Hardware MediaRecorder (MPEG_4 + AAC, 44.1 kHz, 128 kbps) + full playback support.
  * - Automatic OEM-compatible audio source fallback: VOICE_COMMUNICATION -> VOICE_RECOGNITION -> MIC
  */
 object CallRecorderEngine {
     private const val TAG = "CallRecorderEngine"
-    private const val WAV_SAMPLE_RATE = 16000
+    const val WAV_SAMPLE_RATE = 16_000
+    const val WAV_INCREMENTAL_FLUSH_MS = 500L
+    const val WAV_INCREMENTAL_FLUSH_BYTES = 16_000L // ~500ms of 16kHz 16-bit mono PCM
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private var mediaRecorder: MediaRecorder? = null
     private var audioRecord: AudioRecord? = null
     private var wavWriterJob: Job? = null
     private val isWavCapturing = AtomicBoolean(false)
+    private val activeWavPcmBytes = AtomicLong(0L)
     private var timerJob: Job? = null
 
     private val _activeSession = MutableStateFlow<ActiveRecordingSession?>(null)
@@ -104,7 +122,8 @@ object CallRecorderEngine {
         phoneNumber: String,
         callType: String,
         aiHandled: Boolean,
-        format: RecordingFormat
+        format: RecordingFormat = RecordingFormat.WAV,
+        simSlot: Int = 1
     ): Boolean {
         if (_activeSession.value != null) {
             return true
@@ -122,20 +141,9 @@ object CallRecorderEngine {
         val timestamp = System.currentTimeMillis()
         val outputFile = File(dir, "JARVIS_${sanitizedNumber}_${timestamp}.${format.extension}")
 
-        // Enable speaker boost when AI is handling the call so uplink/downlink stay clear on non-root Android
-        try {
-            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            @Suppress("DEPRECATION")
-            if (aiHandled && audioManager != null && !audioManager.isSpeakerphoneOn) {
-                audioManager.isSpeakerphoneOn = true
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Speaker boost skipped: ${e.message}")
-        }
-
         val selectedSourceName = when (format) {
-            RecordingFormat.M4A -> startM4aRecorder(context, outputFile)
             RecordingFormat.WAV -> startWavRecorder(outputFile)
+            RecordingFormat.M4A -> startM4aRecorder(context, outputFile)
         }
 
         if (selectedSourceName == null) {
@@ -152,6 +160,7 @@ object CallRecorderEngine {
             phoneNumber = phoneNumber,
             callType = callType,
             aiHandled = aiHandled,
+            simSlot = simSlot.coerceIn(1, 2),
             format = format,
             audioSourceName = selectedSourceName,
             file = outputFile,
@@ -235,6 +244,7 @@ object CallRecorderEngine {
                 }
                 recorder.startRecording()
                 audioRecord = recorder
+                activeWavPcmBytes.set(0L)
                 isWavCapturing.set(true)
 
                 wavWriterJob = scope.launch {
@@ -253,32 +263,114 @@ object CallRecorderEngine {
         return null
     }
 
+    /**
+     * Streams live PCM chunks into `outputFile` while flushing buffered PCM bytes and updating
+     * the 44-byte RIFF/WAVE header roughly every 500ms so unexpected termination never produces
+     * a corrupt `00:00` file.
+     */
     private fun writeLivePcmToWavFile(recorder: AudioRecord, outputFile: File, bufferSize: Int) {
         var totalAudioBytes = 0L
+        var bytesSinceHeaderUpdate = 0L
+        var lastFlushMs = System.currentTimeMillis()
         try {
             FileOutputStream(outputFile).use { fos ->
                 fos.write(buildWavHeader(0L, WAV_SAMPLE_RATE))
+                fos.flush()
                 val buffer = ByteArray(bufferSize)
                 while (isWavCapturing.get()) {
                     val read = recorder.read(buffer, 0, buffer.size)
                     if (read > 0) {
                         fos.write(buffer, 0, read)
                         totalAudioBytes += read
+                        bytesSinceHeaderUpdate += read
+                        activeWavPcmBytes.set(totalAudioBytes)
+
+                        val now = System.currentTimeMillis()
+                        if (bytesSinceHeaderUpdate >= WAV_INCREMENTAL_FLUSH_BYTES ||
+                            (now - lastFlushMs) >= WAV_INCREMENTAL_FLUSH_MS
+                        ) {
+                            fos.flush()
+                            updateWavHeaderInPlace(outputFile, totalAudioBytes, WAV_SAMPLE_RATE)
+                            bytesSinceHeaderUpdate = 0L
+                            lastFlushMs = now
+                        }
                     } else if (read < 0) {
                         break
                     }
                 }
                 fos.flush()
             }
-            if (totalAudioBytes > 0L) {
-                RandomAccessFile(outputFile, "rw").use { raf ->
-                    raf.seek(0)
-                    raf.write(buildWavHeader(totalAudioBytes, WAV_SAMPLE_RATE))
-                }
-            }
         } catch (e: Exception) {
             Log.e(TAG, "WAV stream write error: ${e.message}")
+        } finally {
+            if (totalAudioBytes > 0L) {
+                updateWavHeaderInPlace(outputFile, totalAudioBytes, WAV_SAMPLE_RATE)
+            }
         }
+    }
+
+    fun updateWavHeaderInPlace(
+        file: File,
+        pcmDataSize: Long,
+        sampleRate: Int = WAV_SAMPLE_RATE
+    ) {
+        if (!file.exists()) return
+        try {
+            RandomAccessFile(file, "rw").use { raf ->
+                raf.seek(0L)
+                raf.write(buildWavHeader(pcmDataSize, sampleRate))
+                raf.fd.sync()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "WAV header update skipped: ${e.message}")
+        }
+    }
+
+    /**
+     * Repairs a WAV file whose RIFF/data chunk header sizes were left at 0 (for example,
+     * after an OS kill mid-call) using actual PCM payload byte length on disk.
+     */
+    fun finalizeWavHeaderFromDisk(file: File, sampleRate: Int = WAV_SAMPLE_RATE): Long {
+        if (!file.exists() || file.length() <= 44L) return 0L
+        val payloadBytes = (file.length() - 44L).coerceAtLeast(0L)
+        if (payloadBytes > 0L) {
+            try {
+                val head = ByteArray(44)
+                RandomAccessFile(file, "rw").use { raf ->
+                    val read = raf.read(head)
+                    val isRiff = read >= 12 &&
+                        head[0] == 'R'.code.toByte() &&
+                        head[1] == 'I'.code.toByte() &&
+                        head[2] == 'F'.code.toByte() &&
+                        head[3] == 'F'.code.toByte()
+                    if (isRiff) {
+                        val headerBuf = ByteBuffer.wrap(head).order(ByteOrder.LITTLE_ENDIAN)
+                        val recordedDataSize = headerBuf.getInt(40).toLong() and 0xFFFFFFFFL
+                        val storedSampleRate = headerBuf.getInt(24).takeIf { it in 8000..192000 } ?: sampleRate
+                        val channels = headerBuf.getShort(22).toInt().takeIf { it in 1..8 } ?: 1
+                        val bits = headerBuf.getShort(34).toInt().takeIf { it in 8..32 } ?: 16
+                        if (recordedDataSize != payloadBytes) {
+                            val repaired = buildWavHeader(
+                                pcmDataSize = payloadBytes,
+                                sampleRate = storedSampleRate,
+                                channels = channels,
+                                bitsPerSample = bits
+                            )
+                            raf.seek(0L)
+                            raf.write(repaired)
+                            raf.fd.sync()
+                        }
+                    } else {
+                        raf.seek(0L)
+                        raf.write(buildWavHeader(payloadBytes, sampleRate))
+                        raf.fd.sync()
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "finalizeWavHeaderFromDisk error: ${e.message}")
+            }
+        }
+        return payloadBytes
     }
 
     fun stopRecording(context: Context, wasAiHandledOverride: Boolean? = null): CallRecordingEntity? {
@@ -292,12 +384,23 @@ object CallRecorderEngine {
             try {
                 audioRecord?.stop()
             } catch (_: Exception) {}
+            val job = wavWriterJob
+            wavWriterJob = null
+            if (job != null) {
+                // Wait cleanly so writeLivePcmToWavFile exits and writes the final RIFF/WAV header
+                runBlocking {
+                    withTimeoutOrNull(1200L) {
+                        job.join()
+                    } ?: run {
+                        job.cancel()
+                    }
+                }
+            }
             try {
                 audioRecord?.release()
             } catch (_: Exception) {}
             audioRecord = null
-            wavWriterJob?.cancel()
-            wavWriterJob = null
+            finalizeWavHeaderFromDisk(current.file, WAV_SAMPLE_RATE)
         } else {
             try {
                 mediaRecorder?.apply {
@@ -317,8 +420,8 @@ object CallRecorderEngine {
         }
 
         val finalFile = current.file
-        // Production integrity check: never save 0-byte or header-only files
-        if (!finalFile.exists() || finalFile.length() <= 128L) {
+        // Production integrity check: never silently lose valid captured PCM, never store 0-byte shell
+        if (!finalFile.exists() || finalFile.length() <= 64L) {
             try {
                 if (finalFile.exists()) finalFile.delete()
             } catch (_: Exception) {}
@@ -326,9 +429,9 @@ object CallRecorderEngine {
             return null
         }
 
-        val durationSec = ((System.currentTimeMillis() - current.startedAtMs) / 1000L)
-            .toInt()
-            .coerceAtLeast(current.elapsedSec.coerceAtLeast(1))
+        val probed = probeAudioFile(finalFile, current.format.name, current.elapsedSec)
+        val wallClockSec = ((System.currentTimeMillis() - current.startedAtMs) / 1000L).toInt()
+        val durationSec = maxOf(probed.durationSec, wallClockSec, current.elapsedSec).coerceAtLeast(1)
 
         val finalAiHandled = wasAiHandledOverride ?: current.aiHandled
 
@@ -343,7 +446,10 @@ object CallRecorderEngine {
             format = current.format.name,
             audioSourceUsed = current.audioSourceName,
             filePath = finalFile.absolutePath,
-            fileSizeBytes = finalFile.length()
+            fileSizeBytes = finalFile.length(),
+            source = if (finalAiHandled) RecordingSourceTag.JARVIS else RecordingSourceTag.DIRECT,
+            simSlot = current.simSlot,
+            integrityStatus = probed.status
         )
 
         scope.launch {
@@ -363,10 +469,135 @@ object CallRecorderEngine {
     }
 
     /**
-     * Builds a standard 44-byte 16-bit Mono PCM RIFF/WAVE header.
+     * Probes any `.wav` or `.m4a` file on disk for playback readiness and real duration.
      */
-    fun buildWavHeader(pcmDataSize: Long, sampleRate: Int = WAV_SAMPLE_RATE): ByteArray {
-        val byteRate = sampleRate * 2
+    fun probeAudioFile(
+        file: File,
+        formatHint: String = "",
+        fallbackDurationSec: Int = 0
+    ): AudioIntegrityProbe {
+        if (!file.exists()) {
+            return AudioIntegrityProbe(RecordingIntegrityStatus.MISSING_FILE, 0, 0L)
+        }
+        val sizeBytes = file.length()
+        if (sizeBytes <= 64L) {
+            return AudioIntegrityProbe(RecordingIntegrityStatus.CORRUPT, 0, sizeBytes)
+        }
+
+        val isWav = formatHint.equals("WAV", ignoreCase = true) ||
+            file.extension.equals("wav", ignoreCase = true) ||
+            hasRiffWaveHeader(file)
+
+        if (isWav) {
+            val wavDur = readWavDurationSec(file)
+            return if (wavDur >= 0) {
+                AudioIntegrityProbe(
+                    status = RecordingIntegrityStatus.VALID,
+                    durationSec = wavDur.coerceAtLeast(fallbackDurationSec.coerceAtLeast(1)),
+                    fileSizeBytes = sizeBytes
+                )
+            } else {
+                AudioIntegrityProbe(RecordingIntegrityStatus.CORRUPT, 0, sizeBytes)
+            }
+        }
+
+        // Compressed M4A / AAC / 3GP validation via MediaMetadataRetriever or MediaExtractor
+        val m4aDur = readCompressedDurationSec(file)
+        return if (m4aDur > 0) {
+            AudioIntegrityProbe(RecordingIntegrityStatus.VALID, m4aDur, sizeBytes)
+        } else {
+            // Try MediaExtractor track check if MediaMetadataRetriever couldn't parse duration
+            if (hasReadableCompressedTrack(file)) {
+                AudioIntegrityProbe(
+                    status = RecordingIntegrityStatus.VALID,
+                    durationSec = fallbackDurationSec.coerceAtLeast(1),
+                    fileSizeBytes = sizeBytes
+                )
+            } else {
+                AudioIntegrityProbe(RecordingIntegrityStatus.CORRUPT, 0, sizeBytes)
+            }
+        }
+    }
+
+    fun hasRiffWaveHeader(file: File): Boolean {
+        if (!file.exists() || file.length() < 12L) return false
+        return try {
+            val head = ByteArray(12)
+            RandomAccessFile(file, "r").use { it.read(head) }
+            head[0] == 'R'.code.toByte() &&
+                head[1] == 'I'.code.toByte() &&
+                head[2] == 'F'.code.toByte() &&
+                head[3] == 'F'.code.toByte() &&
+                head[8] == 'W'.code.toByte() &&
+                head[9] == 'A'.code.toByte() &&
+                head[10] == 'V'.code.toByte() &&
+                head[11] == 'E'.code.toByte()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun readWavDurationSec(file: File): Int {
+        if (!hasRiffWaveHeader(file) || file.length() <= 44L) return -1
+        return try {
+            val header = ByteArray(44)
+            RandomAccessFile(file, "r").use { raf ->
+                if (raf.read(header) < 44) return -1
+            }
+            val bb = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
+            val byteRate = bb.getInt(28).takeIf { it > 0 } ?: (WAV_SAMPLE_RATE * 2)
+            val pcmPayload = (file.length() - 44L).coerceAtLeast(0L)
+            (pcmPayload / byteRate.toLong()).toInt().coerceAtLeast(if (pcmPayload > 0L) 1 else 0)
+        } catch (_: Exception) {
+            -1
+        }
+    }
+
+    private fun readCompressedDurationSec(file: File): Int {
+        val mmr = MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(file.absolutePath)
+            val durMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            if (durMs > 0L) ((durMs + 500L) / 1000L).toInt().coerceAtLeast(1) else 0
+        } catch (_: Exception) {
+            0
+        } finally {
+            try {
+                mmr.release()
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun hasReadableCompressedTrack(file: File): Boolean {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(file.absolutePath)
+            (0 until extractor.trackCount).any { idx ->
+                extractor.getTrackFormat(idx)
+                    .getString(android.media.MediaFormat.KEY_MIME)
+                    .orEmpty()
+                    .startsWith("audio/")
+            }
+        } catch (_: Exception) {
+            false
+        } finally {
+            try {
+                extractor.release()
+            } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Builds a standard 44-byte PCM RIFF/WAVE header.
+     */
+    fun buildWavHeader(
+        pcmDataSize: Long,
+        sampleRate: Int = WAV_SAMPLE_RATE,
+        channels: Int = 1,
+        bitsPerSample: Int = 16
+    ): ByteArray {
+        val byteRate = sampleRate * channels * (bitsPerSample / 8)
+        val blockAlign = (channels * (bitsPerSample / 8)).toShort()
         val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
         header.put("RIFF".toByteArray(Charsets.US_ASCII))
         header.putInt((36L + pcmDataSize).toInt())
@@ -374,11 +605,11 @@ object CallRecorderEngine {
         header.put("fmt ".toByteArray(Charsets.US_ASCII))
         header.putInt(16)
         header.putShort(1) // PCM
-        header.putShort(1) // Mono
+        header.putShort(channels.toShort())
         header.putInt(sampleRate)
         header.putInt(byteRate)
-        header.putShort(2) // BlockAlign
-        header.putShort(16) // BitsPerSample
+        header.putShort(blockAlign)
+        header.putShort(bitsPerSample.toShort())
         header.put("data".toByteArray(Charsets.US_ASCII))
         header.putInt(pcmDataSize.toInt())
         return header.array()
@@ -394,19 +625,9 @@ object CallRecorderEngine {
         }
 
         try {
-            val headerProbe = ByteArray(12)
-            RandomAccessFile(file, "r").use { raf ->
-                raf.read(headerProbe)
-            }
-            val isRiffWave = headerProbe[0] == 'R'.code.toByte() &&
-                headerProbe[1] == 'I'.code.toByte() &&
-                headerProbe[2] == 'F'.code.toByte() &&
-                headerProbe[3] == 'F'.code.toByte()
-
-            if (isRiffWave) {
+            if (hasRiffWaveHeader(file)) {
                 return@withContext extractWavPcmPeaks(file, barCount)
             }
-
             return@withContext extractCompressedFramePeaks(file, barCount)
         } catch (e: Exception) {
             Log.w(TAG, "Waveform extraction fallback for ${file.name}: ${e.message}")

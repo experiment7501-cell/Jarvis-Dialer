@@ -71,9 +71,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.isActive
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -296,16 +298,16 @@ fun NativeInCallScreen(
                                 text = when {
                                     session.isAiHandled -> "JARVIS AI Active"
                                     isBridgeConnected -> "JARVIS Linked"
-                                    else -> "JARVIS Ready"
+                                    else -> "JARVIS Standby"
                                 },
                                 backgroundColor = when {
-                                    session.isAiHandled -> palette.terracottaSoft
-                                    isBridgeConnected -> palette.emeraldSoft
+                                    session.isAiHandled -> palette.teal
+                                    isBridgeConnected -> palette.tealSoft
                                     else -> palette.surface
                                 },
                                 textColor = when {
-                                    session.isAiHandled -> palette.terracottaDark
-                                    isBridgeConnected -> palette.emeraldDark
+                                    session.isAiHandled -> palette.onAccent
+                                    isBridgeConnected -> palette.tealDark
                                     else -> palette.textSecondary
                                 },
                                 icon = if (session.isAiHandled) Icons.Rounded.RecordVoiceOver else Icons.Rounded.Hub
@@ -374,7 +376,7 @@ fun NativeInCallScreen(
                         session.state == CallLifecycleState.INCOMING_RINGING ||
                             session.state == CallLifecycleState.DIALING_OUTGOING ||
                             session.isAiHandled
-                    val haloAccent = if (session.isAiHandled) palette.terracotta else palette.emerald
+                    val haloAccent = if (session.isAiHandled) palette.teal else palette.emerald
                     val haloTransition = rememberInfiniteTransition(label = "caller_halo")
                     val haloScale by haloTransition.animateFloat(
                         initialValue = 1.0f,
@@ -430,11 +432,27 @@ fun NativeInCallScreen(
                         )
                     }
 
+                    var liveElapsedSec by remember(session.callId, session.connectedAtMs) {
+                        mutableIntStateOf(session.elapsedSec)
+                    }
+                    LaunchedEffect(session.callId, session.connectedAtMs, session.state) {
+                        val anchor = session.connectedAtMs
+                        if (anchor != null && (session.state == CallLifecycleState.ACTIVE || session.state == CallLifecycleState.HOLDING)) {
+                            while (isActive) {
+                                val next = ((System.currentTimeMillis() - anchor) / 1000L).toInt().coerceAtLeast(0)
+                                liveElapsedSec = next
+                                delay(500L)
+                            }
+                        } else {
+                            liveElapsedSec = session.elapsedSec
+                        }
+                    }
+
                     val stateLabel = when (session.state) {
                         CallLifecycleState.INCOMING_RINGING -> "Incoming Call"
                         CallLifecycleState.DIALING_OUTGOING -> "Calling..."
-                        CallLifecycleState.HOLDING -> "On Hold • ${formatDurationSeconds(session.elapsedSec)}"
-                        CallLifecycleState.ACTIVE -> formatDurationSeconds(session.elapsedSec)
+                        CallLifecycleState.HOLDING -> "On Hold • ${formatDurationSeconds(liveElapsedSec)}"
+                        CallLifecycleState.ACTIVE -> formatDurationSeconds(liveElapsedSec)
                         else -> "Ending..."
                     }
 
@@ -454,7 +472,7 @@ fun NativeInCallScreen(
                                 fontSize = 16.5.sp,
                                 color = when {
                                     session.isOnHold -> palette.amberDark
-                                    session.isAiHandled -> palette.terracottaDark
+                                    session.isAiHandled -> palette.tealDark
                                     else -> palette.textPrimary
                                 }
                             )
@@ -462,8 +480,8 @@ fun NativeInCallScreen(
 
                         ClayBadgePill(
                             text = if (session.isAiHandled) "AI SpeakerMode" else "Human Audio",
-                            backgroundColor = if (session.isAiHandled) palette.terracottaSoft else palette.emeraldSoft,
-                            textColor = if (session.isAiHandled) palette.terracottaDark else palette.emeraldDark,
+                            backgroundColor = if (session.isAiHandled) palette.tealSoft else palette.emeraldSoft,
+                            textColor = if (session.isAiHandled) palette.tealDark else palette.emeraldDark,
                             icon = if (session.isAiHandled) Icons.Rounded.RecordVoiceOver else Icons.Rounded.Person
                         )
                     }
@@ -474,7 +492,7 @@ fun NativeInCallScreen(
                             fontFamily = PlusJakartaSansFamily,
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 12.sp,
-                            color = if (session.isAiHandled) palette.terracottaDark else palette.textSecondary,
+                            color = if (session.isAiHandled) palette.tealDark else palette.textSecondary,
                             textAlign = TextAlign.Center
                         )
                     }
@@ -587,7 +605,9 @@ fun NativeInCallScreen(
                             }
                         },
                         onHandoverToJarvis = { TelecomCallCoordinator.handoverToJarvisAi(context) },
-                        onTakeOverFromJarvis = { TelecomCallCoordinator.userManualTakeoverFromAi(context) },
+                        onTakeOverFromJarvis = {
+                            TelecomCallCoordinator.userManualTakeoverFromAi(context, session.callId)
+                        },
                         onEndCall = { TelecomCallCoordinator.rejectOrDisconnectCall(context, session.callId) }
                     )
                 }
@@ -726,11 +746,12 @@ private fun IncomingCallClayControls(
         // Always-Visible "Let JARVIS Answer" Control Card for non-emergency incoming calls
         if (!session.isEmergencyBypass) {
             val countdownSuffix = session.aiAutoAnswerCountdownSec?.let { " • Auto in ${it}s" }.orEmpty()
+            val isSmartDialOnly = session.callingMode == JarvisCallingMode.SMART_DIAL_AND_ANNOUNCE
             SculptedClayCard(
                 modifier = Modifier.fillMaxWidth(),
                 cornerRadius = 24.dp,
                 containerColor = palette.surface,
-                borderColor = palette.terracotta.copy(alpha = 0.45f),
+                borderColor = palette.teal.copy(alpha = 0.5f),
                 contentPadding = PaddingValues(12.dp)
             ) {
                 Column(
@@ -744,17 +765,21 @@ private fun IncomingCallClayControls(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "JARVIS AI Call Screening & Answer",
+                                text = if (isSmartDialOnly) {
+                                    "JARVIS Smart Dial & Announce"
+                                } else {
+                                    "JARVIS AI Call Screening & Answer"
+                                },
                                 fontFamily = PlusJakartaSansFamily,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 13.sp,
                                 color = palette.textPrimary
                             )
                             Text(
-                                text = if (isBridgeConnected) {
-                                    "Answers on Speakerphone & streams directly to JARVIS AI"
-                                } else {
-                                    "Answers on Speakerphone & sends wake signal to JARVIS AI"
+                                text = when {
+                                    isSmartDialOnly -> "Manual answer mode • Tap below if you want JARVIS to pick up"
+                                    isBridgeConnected -> "Answers on Speakerphone & streams 16kHz WAV in JARVIS AI"
+                                    else -> "Answers on Speakerphone & sends wake signal to JARVIS AI"
                                 },
                                 fontFamily = PlusJakartaSansFamily,
                                 fontSize = 11.5.sp,
@@ -763,17 +788,17 @@ private fun IncomingCallClayControls(
                         }
                         ClayBadgePill(
                             text = if (isBridgeConnected) "AI Online" else "AI Standby",
-                            backgroundColor = if (isBridgeConnected) palette.emeraldSoft else palette.amberSoft,
-                            textColor = if (isBridgeConnected) palette.emeraldDark else palette.amberDark
+                            backgroundColor = if (isBridgeConnected) palette.tealSoft else palette.amberSoft,
+                            textColor = if (isBridgeConnected) palette.tealDark else palette.amberDark
                         )
                     }
 
                     TactileClayPillButton(
                         text = "Let JARVIS Answer$countdownSuffix",
                         icon = Icons.Rounded.RecordVoiceOver,
-                        containerColor = palette.terracotta,
+                        containerColor = palette.teal,
                         contentColor = palette.onAccent,
-                        borderColor = palette.terracottaDark,
+                        borderColor = palette.tealDark,
                         onClick = onLetJarvisAnswer,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -886,8 +911,8 @@ private fun ActiveCallClayControls(
                     .fillMaxWidth()
                     .testTag("jarvis_ai_control_deck"),
                 cornerRadius = 26.dp,
-                containerColor = if (session.isAiHandled) palette.amberSoft else palette.surface,
-                borderColor = if (session.isAiHandled) palette.amber else palette.terracotta.copy(alpha = 0.4f),
+                containerColor = if (session.isAiHandled) palette.tealSoft else palette.surface,
+                borderColor = if (session.isAiHandled) palette.teal else palette.teal.copy(alpha = 0.42f),
                 contentPadding = PaddingValues(14.dp)
             ) {
                 Column(
@@ -908,7 +933,7 @@ private fun ActiveCallClayControls(
                                 modifier = Modifier
                                     .size(38.dp)
                                     .clip(CircleShape)
-                                    .background(if (session.isAiHandled) palette.terracotta else palette.emerald),
+                                    .background(if (session.isAiHandled) palette.teal else palette.emerald),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
@@ -923,7 +948,7 @@ private fun ActiveCallClayControls(
                                     text = if (session.isAiHandled) {
                                         "JARVIS AI is Speaking"
                                     } else {
-                                        "JARVIS AI & Call Takeover"
+                                        "JARVIS AI & 1-Tap Take Over"
                                     },
                                     fontFamily = PlusJakartaSansFamily,
                                     fontWeight = FontWeight.Bold,
@@ -932,25 +957,25 @@ private fun ActiveCallClayControls(
                                 )
                                 Text(
                                     text = if (session.isAiHandled) {
-                                        "Speakerphone active • Tap Take Over to talk yourself"
+                                        "Single-owner AI WAV capture • Tap Take Over for <150ms handoff"
                                     } else {
-                                        "Tap Let JARVIS Talk to hand call to AI on speakerphone"
+                                        "${session.callingMode.label} • Hand call to AI or record directly"
                                     },
                                     fontFamily = PlusJakartaSansFamily,
                                     fontSize = 11.5.sp,
-                                    color = if (session.isAiHandled) palette.amberDark else palette.textSecondary
+                                    color = if (session.isAiHandled) palette.tealDark else palette.textSecondary
                                 )
                             }
                         }
 
                         ClayBadgePill(
                             text = if (session.isAiHandled) "AI Active" else if (isBridgeConnected) "AI Linked" else "AI Ready",
-                            backgroundColor = if (session.isAiHandled) palette.terracotta else palette.recessed,
+                            backgroundColor = if (session.isAiHandled) palette.teal else palette.recessed,
                             textColor = if (session.isAiHandled) palette.onAccent else palette.textPrimary
                         )
                     }
 
-                    // Dual 3D Warm Cotton Action Buttons: [Let JARVIS Talk] & [Take Over Call]
+                    // Dual 3D Warm Cotton Action Buttons: [Let JARVIS Talk] & [Take Over]
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -958,9 +983,9 @@ private fun ActiveCallClayControls(
                         TactileClayPillButton(
                             text = if (session.isAiHandled) "JARVIS Speaking" else "Let JARVIS Talk",
                             icon = Icons.Rounded.RecordVoiceOver,
-                            containerColor = if (session.isAiHandled) palette.terracotta else palette.terracottaSoft,
-                            contentColor = if (session.isAiHandled) palette.onAccent else palette.terracottaDark,
-                            borderColor = if (session.isAiHandled) palette.terracottaDark else palette.terracotta.copy(alpha = 0.6f),
+                            containerColor = if (session.isAiHandled) palette.teal else palette.tealSoft,
+                            contentColor = if (session.isAiHandled) palette.onAccent else palette.tealDark,
+                            borderColor = if (session.isAiHandled) palette.tealDark else palette.teal.copy(alpha = 0.6f),
                             onClick = onHandoverToJarvis,
                             modifier = Modifier
                                 .weight(1f)
@@ -969,11 +994,11 @@ private fun ActiveCallClayControls(
                         )
 
                         TactileClayPillButton(
-                            text = "Take Over Call",
+                            text = "Take Over",
                             icon = Icons.Rounded.Person,
-                            containerColor = if (session.isAiHandled) palette.emerald else palette.surface,
+                            containerColor = if (session.isAiHandled) palette.terracotta else palette.surface,
                             contentColor = if (session.isAiHandled) palette.onAccent else palette.textPrimary,
-                            borderColor = if (session.isAiHandled) palette.emeraldDark else palette.border,
+                            borderColor = if (session.isAiHandled) palette.terracottaDark else palette.border,
                             onClick = onTakeOverFromJarvis,
                             modifier = Modifier
                                 .weight(1f)
@@ -1105,11 +1130,22 @@ private fun ActiveCallClayControls(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceEvenly
                 ) {
+                    val isAiOwnedRecorder =
+                        session.isAiHandled && session.callingMode == JarvisCallingMode.FULL_AI_ASSISTANT
                     InCallGridTile(
-                        label = if (activeRecording != null) "Stop Rec" else "Record",
-                        icon = if (activeRecording != null) Icons.Rounded.Stop else Icons.Rounded.FiberManualRecord,
-                        isActive = activeRecording != null,
-                        activeColor = palette.amber,
+                        label = when {
+                            isAiOwnedRecorder -> "JARVIS Rec"
+                            activeRecording != null -> "Stop Rec"
+                            else -> "Record"
+                        },
+                        icon = when {
+                            isAiOwnedRecorder -> Icons.Rounded.RecordVoiceOver
+                            activeRecording != null -> Icons.Rounded.Stop
+                            else -> Icons.Rounded.FiberManualRecord
+                        },
+                        isActive = activeRecording != null || isAiOwnedRecorder,
+                        activeColor = if (isAiOwnedRecorder) palette.teal else palette.amber,
+                        enabled = !isAiOwnedRecorder,
                         onClick = onToggleRecord,
                         testTag = "incall_record_button"
                     )
@@ -1157,6 +1193,7 @@ private fun InCallGridTile(
     icon: ImageVector,
     isActive: Boolean,
     activeColor: Color,
+    enabled: Boolean = true,
     onClick: () -> Unit,
     testTag: String
 ) {
@@ -1174,7 +1211,7 @@ private fun InCallGridTile(
             .width(88.dp)
             .testTag(testTag)
             .clip(RoundedCornerShape(18.dp))
-            .clickable { onClick() }
+            .clickable(enabled = enabled) { onClick() }
             .padding(vertical = 4.dp)
     ) {
         Box(

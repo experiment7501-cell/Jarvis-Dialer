@@ -11,7 +11,20 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Update
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
+
+object RecordingSourceTag {
+    const val JARVIS = "JARVIS"
+    const val DIRECT = "DIRECT"
+}
+
+object RecordingIntegrityStatus {
+    const val VALID = "VALID"
+    const val CORRUPT = "CORRUPT"
+    const val MISSING_FILE = "MISSING_FILE"
+}
 
 @Entity(tableName = "call_recordings")
 data class CallRecordingEntity(
@@ -23,11 +36,23 @@ data class CallRecordingEntity(
     val durationSec: Int,
     val callType: String, // "INCOMING", "OUTGOING"
     val aiHandled: Boolean,
-    val format: String, // "M4A" or "WAV"
-    val audioSourceUsed: String, // "VOICE_COMMUNICATION", "VOICE_RECOGNITION", "MIC"
+    val format: String, // "WAV" or "M4A"
+    val audioSourceUsed: String, // "VOICE_COMMUNICATION", "VOICE_RECOGNITION", "MIC", "JARVIS_BRIDGE"
     val filePath: String,
-    val fileSizeBytes: Long
-)
+    val fileSizeBytes: Long,
+    val source: String = if (aiHandled) RecordingSourceTag.JARVIS else RecordingSourceTag.DIRECT,
+    val simSlot: Int = 1,
+    val remoteAuthority: String? = null,
+    val remoteId: String? = null,
+    val localMirrorPath: String? = null,
+    val integrityStatus: String = RecordingIntegrityStatus.VALID
+) {
+    val isJarvisSource: Boolean
+        get() = source == RecordingSourceTag.JARVIS || aiHandled
+
+    val hasValidAudio: Boolean
+        get() = integrityStatus == RecordingIntegrityStatus.VALID
+}
 
 @Entity(tableName = "contacts")
 data class ContactEntity(
@@ -75,8 +100,28 @@ interface JarvisPhoneDao {
     @Query("SELECT * FROM call_recordings WHERE id = :id LIMIT 1")
     suspend fun getRecordingById(id: Long): CallRecordingEntity?
 
+    @Query("SELECT * FROM call_recordings WHERE remoteAuthority = :remoteAuthority AND remoteId = :remoteId LIMIT 1")
+    suspend fun findRecordingByRemoteKey(remoteAuthority: String, remoteId: String): CallRecordingEntity?
+
+    @Query("SELECT * FROM call_recordings WHERE callId = :callId AND source = :source LIMIT 1")
+    suspend fun findRecordingByCallAndSource(callId: String, source: String): CallRecordingEntity?
+
+    @Query("SELECT * FROM call_recordings WHERE filePath = :filePath LIMIT 1")
+    suspend fun findRecordingByFilePath(filePath: String): CallRecordingEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertRecording(recording: CallRecordingEntity): Long
+
+    @Update
+    suspend fun updateRecording(recording: CallRecordingEntity)
+
+    @Query("UPDATE call_recordings SET integrityStatus = :integrityStatus, durationSec = :durationSec, fileSizeBytes = :fileSizeBytes WHERE id = :id")
+    suspend fun updateRecordingIntegrity(
+        id: Long,
+        integrityStatus: String,
+        durationSec: Int,
+        fileSizeBytes: Long
+    )
 
     @Query("DELETE FROM call_recordings WHERE id = :id")
     suspend fun deleteRecordingById(id: Long)
@@ -152,7 +197,7 @@ interface JarvisPhoneDao {
         CallLogEntity::class,
         BlockedNumberEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class JarvisPhoneDatabase : RoomDatabase() {
@@ -162,6 +207,18 @@ abstract class JarvisPhoneDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: JarvisPhoneDatabase? = null
 
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE call_recordings ADD COLUMN source TEXT NOT NULL DEFAULT 'DIRECT'")
+                db.execSQL("ALTER TABLE call_recordings ADD COLUMN simSlot INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE call_recordings ADD COLUMN remoteAuthority TEXT")
+                db.execSQL("ALTER TABLE call_recordings ADD COLUMN remoteId TEXT")
+                db.execSQL("ALTER TABLE call_recordings ADD COLUMN localMirrorPath TEXT")
+                db.execSQL("ALTER TABLE call_recordings ADD COLUMN integrityStatus TEXT NOT NULL DEFAULT 'VALID'")
+                db.execSQL("UPDATE call_recordings SET source = CASE WHEN aiHandled = 1 THEN 'JARVIS' ELSE 'DIRECT' END")
+            }
+        }
+
         fun getInstance(context: Context): JarvisPhoneDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -169,7 +226,7 @@ abstract class JarvisPhoneDatabase : RoomDatabase() {
                     JarvisPhoneDatabase::class.java,
                     "jarvis_phone.db"
                 )
-                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    .addMigrations(MIGRATION_1_2)
                     .build()
                     .also { INSTANCE = it }
             }

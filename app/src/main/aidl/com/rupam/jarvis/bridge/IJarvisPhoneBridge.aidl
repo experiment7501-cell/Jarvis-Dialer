@@ -15,4 +15,8 @@ interface IJarvisPhoneBridge {
     boolean stopRecording(String callId);
     String getActiveCallStateJson();
     String getRecordingsJson();
+    boolean takeOverCall(String callId);
+    boolean setCallingMode(String mode);
+    boolean endCall(String callId);
+    long pingBridge();
 }

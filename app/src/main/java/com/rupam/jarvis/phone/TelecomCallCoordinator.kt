@@ -14,6 +14,7 @@ import android.media.ToneGenerator
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -37,16 +38,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.util.IdentityHashMap
 import java.util.Locale
-
-enum class CallLifecycleState {
-    IDLE,
-    INCOMING_RINGING,
-    DIALING_OUTGOING,
-    ACTIVE,
-    HOLDING,
-    DISCONNECTED
-}
 
 enum class AudioRouteMode(val label: String, val telecomRoute: Int) {
     EARPIECE("Earpiece", CallAudioState.ROUTE_EARPIECE),
@@ -73,6 +66,7 @@ data class ActiveCallSession(
     val state: CallLifecycleState = CallLifecycleState.DIALING_OUTGOING,
     val isEmergencyBypass: Boolean = false,
     val isAiHandled: Boolean = false,
+    val callingMode: JarvisCallingMode = JarvisCallingMode.FULL_AI_ASSISTANT,
     val isRingerSilenced: Boolean = false,
     val aiAutoAnswerCountdownSec: Int? = null,
     val aiStatusBanner: String? = null,
@@ -85,6 +79,7 @@ data class ActiveCallSession(
     val canConferenceMerge: Boolean = false,
     val isConferenceMerged: Boolean = false,
     val audioRoute: AudioRouteMode = AudioRouteMode.EARPIECE,
+    val preAiAudioRoute: AudioRouteMode = AudioRouteMode.EARPIECE,
     val supportedAudioRoutes: Set<AudioRouteMode> = setOf(AudioRouteMode.EARPIECE, AudioRouteMode.SPEAKER),
     val connectedAtMs: Long? = null,
     val elapsedSec: Int = 0,
@@ -93,20 +88,23 @@ data class ActiveCallSession(
 
 /**
  * Production Android Telecom Coordinator (Zero Simulated Calls / Zero Fake Timers).
- * Strictly driven by Android `TelecomManager` and `JarvisInCallService` `Call.Callback` events,
- * enforcing Default Dialer role (`ROLE_DIALER`) for outgoing calls while preserving emergency
- * safety access, managing real multi-call Hold/Swap/Conference Merge, Flip-to-Silence
- * accelerometer monitoring, Spoken Caller ID TTS, and the 5s + 800ms JARVIS AI Failsafe.
+ * - Synchronized with `CallSessionRegistry` + 2s Active-Call Reconciliation Watchdog
+ * - Zero-Contention Audio Policy: defers Dialer recorder while RINGING or when
+ *   `FULL_AI_ASSISTANT` owns the call, and executes `<150ms` manual Take Over
+ *   with pre-AI Bluetooth/Earpiece restoration and 150ms mic-release settle guard.
  */
 object TelecomCallCoordinator {
     private const val TAG = "TelecomCoordinator"
+    const val AI_HANDOFF_SETTLE_MS = 150L
 
     val EMERGENCY_NUMBERS = setOf("112", "100", "101", "102", "108", "911")
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val scope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
     private var callTimerJob: Job? = null
     private var autoAnswerFailsafeJob: Job? = null
     private var provisionalBindJob: Job? = null
+    private var postTakeoverRecordJob: Job? = null
+    private var watchdogJob: Job? = null
     private var toneGenerator: ToneGenerator? = null
 
     private var ttsEngine: TextToSpeech? = null
@@ -114,9 +112,11 @@ object TelecomCallCoordinator {
     private var sensorManager: SensorManager? = null
     private var flipListenerRegistered = false
     private var sawFaceUpDuringRing = false
+    private var lastAiRouteChangeElapsedMs = 0L
 
     var activeInCallService: JarvisInCallService? = null
     private val nativeCalls = LinkedHashMap<String, Call>()
+    private val callToDeterministicId = IdentityHashMap<Call, String>()
 
     private val _currentCall = MutableStateFlow<ActiveCallSession?>(null)
     val currentCall: StateFlow<ActiveCallSession?> = _currentCall.asStateFlow()
@@ -124,21 +124,167 @@ object TelecomCallCoordinator {
     private val _lastQuickReplyToast = MutableStateFlow<String?>(null)
     val lastQuickReplyToast: StateFlow<String?> = _lastQuickReplyToast.asStateFlow()
 
+    // ========================================================================
+    // Pure Unit-Testable Decision Policies (Phase 3)
+    // ========================================================================
+
+    fun shouldAutoAnswerOnRing(
+        isEmergency: Boolean,
+        isBridgeConnected: Boolean,
+        autoAnswerEnabled: Boolean,
+        callingMode: JarvisCallingMode
+    ): Boolean {
+        return !isEmergency &&
+            isBridgeConnected &&
+            autoAnswerEnabled &&
+            callingMode == JarvisCallingMode.FULL_AI_ASSISTANT
+    }
+
+    /**
+     * Zero-Contention Recorder Policy:
+     * When `FULL_AI_ASSISTANT` actively owns a call (`isAiHandled == true`), Jarvis-Dialer MUST
+     * defer microphone capture to `com.jarvis.assistant`'s Phase 3 dual-track WAV pipeline.
+     * Dialer only records Direct human calls (via `AUTO_ALL_CALLS` or manual tap).
+     */
+    fun shouldDialerRecordActiveCall(
+        recordingMode: RecordingMode,
+        isAiHandled: Boolean,
+        callingMode: JarvisCallingMode,
+        isManualTrigger: Boolean = false
+    ): Boolean {
+        if (isAiHandled && callingMode == JarvisCallingMode.FULL_AI_ASSISTANT) {
+            return false
+        }
+        if (isManualTrigger) return true
+        return recordingMode == RecordingMode.AUTO_ALL_CALLS
+    }
+
+    fun resolveRestoredHumanRoute(
+        preAiAudioRoute: AudioRouteMode,
+        supportedRoutes: Set<AudioRouteMode>
+    ): AudioRouteMode {
+        if (AudioRouteMode.BLUETOOTH in supportedRoutes) return AudioRouteMode.BLUETOOTH
+        if (AudioRouteMode.WIRED_HEADSET in supportedRoutes) return AudioRouteMode.WIRED_HEADSET
+        if (preAiAudioRoute != AudioRouteMode.SPEAKER && preAiAudioRoute in supportedRoutes) {
+            return preAiAudioRoute
+        }
+        return AudioRouteMode.EARPIECE
+    }
+
+    // ========================================================================
+    // Deterministic ID & Live Reconciliation
+    // ========================================================================
+
+    @Synchronized
+    fun getOrCreateCallId(call: Call): String {
+        callToDeterministicId[call]?.let { return it }
+        val details = call.details
+        val number = details?.handle?.schemeSpecificPart.orEmpty()
+        val creationMs = details?.creationTimeMillis?.takeIf { it > 0L } ?: System.currentTimeMillis()
+        val stateInt = extractTelecomState(call)
+        val isIncoming = stateInt == Call.STATE_RINGING ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                details?.callDirection == Call.Details.DIRECTION_INCOMING)
+        val id = CallSessionRegistry.computeDeterministicCallId(
+            identityHash = System.identityHashCode(call),
+            phoneNumber = number,
+            creationTimeMs = creationMs,
+            isIncoming = isIncoming
+        )
+        callToDeterministicId[call] = id
+        return id
+    }
+
     fun hasLiveTelecomCall(): Boolean {
         val anyLiveNative = nativeCalls.values.any { call ->
             CallNotificationDecisionEngine.isLiveCallState(extractTelecomState(call))
         }
         if (anyLiveNative) return true
         val cur = _currentCall.value
-        return cur != null && cur.state != CallLifecycleState.DISCONNECTED && cur.state != CallLifecycleState.IDLE
+        return cur != null &&
+            cur.state != CallLifecycleState.DISCONNECTED &&
+            cur.state != CallLifecycleState.IDLE
+    }
+
+    fun startReconciliationWatchdog(context: Context) {
+        if (watchdogJob?.isActive == true) return
+        val appContext = context.applicationContext
+        watchdogJob = scope.launch {
+            while (isActive) {
+                delay(CallSessionRegistry.WATCHDOG_INTERVAL_MS)
+                val service = activeInCallService
+                val cur = _currentCall.value
+                if (!CallSessionRegistry.hasAnyActiveEntries() && cur == null && nativeCalls.isEmpty()) {
+                    watchdogJob = null
+                    break
+                }
+                if (service != null) {
+                    val liveSystemIds = service.snapshotLiveSystemCallIds()
+                    reconcileCallsWithSystem(appContext, liveSystemIds)
+                }
+            }
+        }
+    }
+
+    fun reconcileCallsWithSystem(context: Context, liveSystemCallIds: Set<String>) {
+        val orphanedEntries = CallSessionRegistry.reconcileAgainstLiveCallIds(liveSystemCallIds)
+        val iterator = nativeCalls.entries.iterator()
+        while (iterator.hasNext()) {
+            val (id, call) = iterator.next()
+            val state = extractTelecomState(call)
+            if (!liveSystemCallIds.contains(id) || state == Call.STATE_DISCONNECTED) {
+                iterator.remove()
+                callToDeterministicId.remove(call)
+            }
+        }
+
+        for (orphan in orphanedEntries) {
+            JarvisBridgeService.appendLog(
+                "FAILSAFE",
+                "Watchdog cleared ghost session ${orphan.callId} (dur=${orphan.computeDurationSec()}s)"
+            )
+            val cur = _currentCall.value
+            if (cur != null && cur.callId == orphan.callId) {
+                finalizeAndClearCallSession(context, cur, orphan.disconnectInfo)
+            } else {
+                JarvisBridgeService.notifyCallEnded(
+                    callId = orphan.callId,
+                    phoneNumber = orphan.phoneNumber,
+                    callerName = orphan.callerName,
+                    isAiHandled = orphan.isAiHandled,
+                    disconnectInfo = orphan.disconnectInfo,
+                    durationSec = orphan.computeDurationSec()
+                )
+            }
+        }
+
+        val current = _currentCall.value
+        if (current != null &&
+            !current.callId.startsWith("pending_") &&
+            !liveSystemCallIds.contains(current.callId)
+        ) {
+            JarvisBridgeService.appendLog(
+                "FAILSAFE",
+                "Watchdog evicted stale UI session ${current.callId}"
+            )
+            finalizeAndClearCallSession(context, current, CallDisconnectInfo())
+        }
+
+        if (liveSystemCallIds.isEmpty() && _currentCall.value == null) {
+            JarvisInCallService.dismissCallNotification(context)
+        }
     }
 
     fun onInCallServiceUnbound(context: Context) {
         provisionalBindJob?.cancel()
+        postTakeoverRecordJob?.cancel()
+        watchdogJob?.cancel()
         nativeCalls.clear()
+        callToDeterministicId.clear()
+        CallSessionRegistry.clearAll()
         val cur = _currentCall.value
         if (cur != null) {
-            finalizeAndClearCallSession(context, cur)
+            finalizeAndClearCallSession(context, cur, CallDisconnectInfo())
         } else {
             JarvisInCallService.dismissCallNotification(context)
         }
@@ -170,6 +316,29 @@ object TelecomCallCoordinator {
             tm?.defaultDialerPackage == context.packageName
         } catch (_: Exception) {
             false
+        }
+    }
+
+    fun updateCallingMode(context: Context, mode: JarvisCallingMode) {
+        PhoneDataRepository.getInstance(context).updateSettings { it.copy(jarvisCallingMode = mode) }
+        val cur = _currentCall.value ?: return
+        val nextCur = cur.copy(callingMode = mode)
+        _currentCall.value = nextCur
+        CallSessionRegistry.markAiHandled(cur.callId, cur.isAiHandled, mode)
+
+        if (mode == JarvisCallingMode.SMART_DIAL_AND_ANNOUNCE &&
+            cur.state == CallLifecycleState.INCOMING_RINGING
+        ) {
+            autoAnswerFailsafeJob?.cancel()
+            _currentCall.value = nextCur.copy(
+                aiAutoAnswerCountdownSec = null,
+                aiStatusBanner = "Smart Dial & Announce — Ringing for Human Answer"
+            )
+        } else if (cur.isAiHandled && mode == JarvisCallingMode.FULL_AI_ASSISTANT) {
+            // Ensure Dialer relinquishes local recorder immediately if assistant took full control
+            if (CallRecorderEngine.activeSession.value?.callId == cur.callId) {
+                CallRecorderEngine.stopRecording(context, wasAiHandledOverride = true)
+            }
         }
     }
 
@@ -274,13 +443,6 @@ object TelecomCallCoordinator {
         } catch (_: Exception) {}
     }
 
-    /**
-     * Places a genuine cellular call via Android `TelecomManager.placeCall()`.
-     * Strictly requires `ROLE_DIALER` for normal calls (zero simulated calls).
-     * Immediately initializes a provisional `DIALING_OUTGOING` session and launches
-     * `NativeInCallActivity` synchronously from the foreground so the user immediately sees
-     * the custom JARVIS In-Call UI with zero BAL delay or Google Phone flash.
-     */
     fun placeOutgoingCall(
         context: Context,
         phoneNumber: String,
@@ -324,8 +486,10 @@ object TelecomCallCoordinator {
 
             val pendingCallId = "pending_${System.currentTimeMillis()}"
             val carrierLabel = DeviceTelephonyController.profile.value.labelForSlot(simSlot)
+            val settings = PhoneDataRepository.getInstance(context).settings.value
 
             if (_currentCall.value == null) {
+                val now = System.currentTimeMillis()
                 _currentCall.value = ActiveCallSession(
                     callId = pendingCallId,
                     phoneNumber = cleanNumber,
@@ -335,8 +499,25 @@ object TelecomCallCoordinator {
                     isIncoming = false,
                     state = CallLifecycleState.DIALING_OUTGOING,
                     isEmergencyBypass = emergency,
+                    callingMode = settings.jarvisCallingMode,
                     aiStatusBanner = if (emergency) "Emergency Bypass — Direct Human Connection" else "Connecting cellular line..."
                 )
+                CallSessionRegistry.registerOrUpdate(
+                    CallRegistryEntry(
+                        callId = pendingCallId,
+                        phoneNumber = cleanNumber,
+                        callerName = cleanNumber,
+                        simSlot = simSlot,
+                        carrierLabel = carrierLabel,
+                        isIncoming = false,
+                        state = CallLifecycleState.DIALING_OUTGOING,
+                        createdAtMs = now,
+                        callingMode = settings.jarvisCallingMode,
+                        isProvisional = true
+                    )
+                )
+                startReconciliationWatchdog(context)
+
                 scope.launch {
                     val resolvedName = PhoneDataRepository.getInstance(context).resolveCallerName(cleanNumber)
                     val cur = _currentCall.value
@@ -346,9 +527,10 @@ object TelecomCallCoordinator {
                 }
                 provisionalBindJob?.cancel()
                 provisionalBindJob = scope.launch {
-                    delay(10_000L)
+                    delay(CallSessionRegistry.PROVISIONAL_STALE_TIMEOUT_MS)
                     val cur = _currentCall.value
                     if (cur != null && cur.callId == pendingCallId && nativeCalls.isEmpty()) {
+                        CallSessionRegistry.remove(pendingCallId)
                         _currentCall.value = null
                         JarvisInCallService.dismissCallNotification(context)
                     }
@@ -357,7 +539,7 @@ object TelecomCallCoordinator {
 
             launchNativeInCallActivity(context)
             CallPlacementResult.Placed(pendingCallId)
-        } catch (e: SecurityException) {
+        } catch (_: SecurityException) {
             CallPlacementResult.RequiresCallPermission
         } catch (e: Exception) {
             Log.e(TAG, "TelecomManager.placeCall failed: ${e.message}")
@@ -365,29 +547,45 @@ object TelecomCallCoordinator {
         }
     }
 
-    /**
-     * Called by `JarvisInCallService.onCallAdded(call)` when a genuine cellular/VoIP call enters Telecom.
-     * Synchronously populates `_currentCall.value` BEFORE launching the contact-lookup coroutine so
-     * `NativeInCallActivity` never sees a null session on initial launch.
-     */
     fun onSystemTelecomCallAdded(context: Context, call: Call) {
         provisionalBindJob?.cancel()
-        val callId = "telecom_${System.identityHashCode(call)}"
+        val callId = getOrCreateCallId(call)
         nativeCalls[callId] = call
         val stateInt = extractTelecomState(call)
         val handleNumber = call.details?.handle?.schemeSpecificPart?.ifBlank { "Private Number" } ?: "Private Number"
         val initialDisplayName = call.details?.callerDisplayName?.takeIf { it.isNotBlank() } ?: handleNumber
         val emergency = isEmergencyNumber(handleNumber)
         val repo = PhoneDataRepository.getInstance(context)
+        val settings = repo.settings.value
         val detectedSlot = resolveSimSlotForCall(call)
         val carrierLabel = DeviceTelephonyController.profile.value.labelForSlot(detectedSlot)
+        val isIncomingDirection = stateInt == Call.STATE_RINGING ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                call.details?.callDirection == Call.Details.DIRECTION_INCOMING)
 
-        // If another real Telecom call is already primary (not a provisional pending_ session), bind as secondary
         val existing = _currentCall.value
         val isReplacingProvisional = existing != null && existing.callId.startsWith("pending_")
+        if (isReplacingProvisional && existing != null) {
+            CallSessionRegistry.remove(existing.callId)
+        }
+
         if (existing != null && !isReplacingProvisional && existing.callId != callId && stateInt != Call.STATE_RINGING) {
+            CallSessionRegistry.registerOrUpdate(
+                CallRegistryEntry(
+                    callId = callId,
+                    phoneNumber = handleNumber,
+                    callerName = initialDisplayName,
+                    simSlot = detectedSlot,
+                    carrierLabel = carrierLabel,
+                    isIncoming = isIncomingDirection,
+                    state = mapTelecomState(stateInt),
+                    createdAtMs = call.details?.creationTimeMillis ?: System.currentTimeMillis(),
+                    callingMode = settings.jarvisCallingMode
+                )
+            )
             refreshMultiCallState(context)
             launchNativeInCallActivity(context)
+            startReconciliationWatchdog(context)
             return
         }
 
@@ -398,9 +596,28 @@ object TelecomCallCoordinator {
         }
 
         if (stateInt == Call.STATE_RINGING) {
-            val settings = repo.settings.value
             val bridgeConnected = JarvisBridgeService.isBridgeConnected.value
-            val shouldAutoAnswer = !emergency && bridgeConnected && settings.autoAnswerEnabled
+            val shouldAutoAnswer = shouldAutoAnswerOnRing(
+                isEmergency = emergency,
+                isBridgeConnected = bridgeConnected,
+                autoAnswerEnabled = settings.autoAnswerEnabled,
+                callingMode = settings.jarvisCallingMode
+            )
+
+            // STRICT SINGLE-OWNER POLICY: NEVER open AudioRecord/MediaRecorder during RINGING
+            CallSessionRegistry.registerOrUpdate(
+                CallRegistryEntry(
+                    callId = callId,
+                    phoneNumber = handleNumber,
+                    callerName = initialName,
+                    simSlot = detectedSlot,
+                    carrierLabel = carrierLabel,
+                    isIncoming = true,
+                    state = CallLifecycleState.INCOMING_RINGING,
+                    createdAtMs = call.details?.creationTimeMillis ?: System.currentTimeMillis(),
+                    callingMode = settings.jarvisCallingMode
+                )
+            )
 
             _currentCall.value = ActiveCallSession(
                 callId = callId,
@@ -412,9 +629,12 @@ object TelecomCallCoordinator {
                 state = CallLifecycleState.INCOMING_RINGING,
                 isEmergencyBypass = emergency,
                 isAiHandled = false,
+                callingMode = settings.jarvisCallingMode,
                 aiAutoAnswerCountdownSec = if (shouldAutoAnswer) settings.autoAnswerDelaySec else null,
                 aiStatusBanner = when {
                     emergency -> "Emergency number — Direct Human Connection"
+                    settings.jarvisCallingMode == JarvisCallingMode.SMART_DIAL_AND_ANNOUNCE && bridgeConnected ->
+                        "Smart Dial & Announce — JARVIS Announcing Caller"
                     shouldAutoAnswer -> "JARVIS Failsafe Handshake in ${settings.autoAnswerDelaySec}s..."
                     else -> null
                 }
@@ -422,6 +642,7 @@ object TelecomCallCoordinator {
 
             registerFlipToSilenceSensorIfEnabled(context)
             launchNativeInCallActivity(context)
+            startReconciliationWatchdog(context)
 
             if (shouldAutoAnswer) {
                 startAutoAnswerFailsafeCoroutine(context, callId, handleNumber, settings.autoAnswerDelaySec)
@@ -440,21 +661,40 @@ object TelecomCallCoordinator {
             }
         } else {
             val lifecycleState = mapTelecomState(stateInt)
-            val now = if (lifecycleState == CallLifecycleState.ACTIVE) System.currentTimeMillis() else null
+            val connectTime = call.details?.connectTimeMillis?.takeIf { it > 0L }
+                ?: if (lifecycleState == CallLifecycleState.ACTIVE) System.currentTimeMillis() else null
+
+            CallSessionRegistry.registerOrUpdate(
+                CallRegistryEntry(
+                    callId = callId,
+                    phoneNumber = handleNumber,
+                    callerName = initialName,
+                    simSlot = detectedSlot,
+                    carrierLabel = carrierLabel,
+                    isIncoming = isIncomingDirection,
+                    state = lifecycleState,
+                    createdAtMs = call.details?.creationTimeMillis ?: System.currentTimeMillis(),
+                    connectedAtMs = connectTime,
+                    callingMode = settings.jarvisCallingMode
+                )
+            )
+
             _currentCall.value = ActiveCallSession(
                 callId = callId,
                 phoneNumber = handleNumber,
                 callerName = initialName,
                 simSlot = detectedSlot,
                 carrierLabel = carrierLabel,
-                isIncoming = false,
+                isIncoming = isIncomingDirection,
                 state = lifecycleState,
                 isEmergencyBypass = emergency,
                 isAiHandled = if (isReplacingProvisional) (existing?.isAiHandled == true) else false,
+                callingMode = settings.jarvisCallingMode,
                 aiStatusBanner = if (emergency) "Emergency Bypass — Direct Human Connection" else null,
-                connectedAtMs = now
+                connectedAtMs = connectTime
             )
             launchNativeInCallActivity(context)
+            startReconciliationWatchdog(context)
             JarvisBridgeService.notifyCallStateChanged(callId, lifecycleState.name, handleNumber, false)
             if (lifecycleState == CallLifecycleState.ACTIVE) {
                 onCallBecameActive(context, callId)
@@ -473,18 +713,21 @@ object TelecomCallCoordinator {
         refreshMultiCallState(context)
     }
 
-    /**
-     * Stateful handler for `Call.Callback.onStateChanged` (prevents timer resets & duplicate TTS triggers).
-     */
     fun onSystemTelecomCallUpdated(context: Context, call: Call, stateInt: Int) {
         provisionalBindJob?.cancel()
-        val callId = "telecom_${System.identityHashCode(call)}"
+        val callId = getOrCreateCallId(call)
         if (stateInt == Call.STATE_DISCONNECTED) {
             onSystemTelecomCallRemoved(context, call)
             return
         }
         nativeCalls[callId] = call
         val mappedState = mapTelecomState(stateInt)
+        val telecomConnectMs = call.details?.connectTimeMillis?.takeIf { it > 0L }
+
+        CallSessionRegistry.transitionState(
+            callId = callId,
+            targetState = mappedState
+        )
 
         val cur = _currentCall.value
         if (cur == null || cur.callId.startsWith("pending_")) {
@@ -500,15 +743,23 @@ object TelecomCallCoordinator {
         val wasActive = cur.connectedAtMs != null
         val isNowActive = mappedState == CallLifecycleState.ACTIVE
         val isNowHolding = mappedState == CallLifecycleState.HOLDING
+        val resolvedConnectMs = when {
+            telecomConnectMs != null -> telecomConnectMs
+            isNowActive && !wasActive -> System.currentTimeMillis()
+            else -> cur.connectedAtMs
+        }
 
         _currentCall.value = cur.copy(
             state = mappedState,
             isOnHold = isNowHolding,
-            connectedAtMs = if (isNowActive && !wasActive) System.currentTimeMillis() else cur.connectedAtMs,
-            aiAutoAnswerCountdownSec = if (isNowActive) null else cur.aiAutoAnswerCountdownSec
+            connectedAtMs = resolvedConnectMs,
+            aiAutoAnswerCountdownSec = if (isNowActive) null else cur.aiAutoAnswerCountdownSec,
+            aiStatusBanner = if (mappedState == CallLifecycleState.DISCONNECTING) "Ending call..." else cur.aiStatusBanner
         )
 
-        if (isNowActive && !wasActive) {
+        if (mappedState == CallLifecycleState.DISCONNECTING) {
+            JarvisBridgeService.notifyCallStateChanged(callId, "DISCONNECTING", cur.phoneNumber, cur.isAiHandled)
+        } else if (isNowActive && !wasActive) {
             autoAnswerFailsafeJob?.cancel()
             unregisterFlipToSilenceSensor()
             try {
@@ -524,11 +775,24 @@ object TelecomCallCoordinator {
 
     fun onSystemTelecomCallRemoved(context: Context, call: Call) {
         provisionalBindJob?.cancel()
-        val callId = "telecom_${System.identityHashCode(call)}"
+        val callId = getOrCreateCallId(call)
+        val disconnectInfo = CallSessionRegistry.extractDisconnectInfo(call)
+        val regRemoved = CallSessionRegistry.remove(callId)
         nativeCalls.remove(callId)
+        callToDeterministicId.remove(call)
 
         val cur = _currentCall.value
         if (cur == null) {
+            if (regRemoved != null) {
+                JarvisBridgeService.notifyCallEnded(
+                    callId = regRemoved.callId,
+                    phoneNumber = regRemoved.phoneNumber,
+                    callerName = regRemoved.callerName,
+                    isAiHandled = regRemoved.isAiHandled,
+                    disconnectInfo = disconnectInfo,
+                    durationSec = regRemoved.computeDurationSec()
+                )
+            }
             if (nativeCalls.isEmpty()) {
                 JarvisInCallService.dismissCallNotification(context)
             }
@@ -536,8 +800,7 @@ object TelecomCallCoordinator {
         }
 
         if (cur.callId == callId || cur.callId.startsWith("pending_") || nativeCalls.isEmpty()) {
-            finalizeAndClearCallSession(context, cur)
-            // If a real secondary call still remains in Telecom, promote it to primary
+            finalizeAndClearCallSession(context, cur, disconnectInfo)
             val nextRemaining = nativeCalls.values.firstOrNull {
                 CallNotificationDecisionEngine.isLiveCallState(extractTelecomState(it))
             }
@@ -545,9 +808,21 @@ object TelecomCallCoordinator {
                 onSystemTelecomCallAdded(context, nextRemaining)
             } else {
                 nativeCalls.clear()
+                callToDeterministicId.clear()
                 JarvisInCallService.dismissCallNotification(context)
             }
         } else {
+            // Secondary call disconnected while primary remained live
+            if (regRemoved != null) {
+                JarvisBridgeService.notifyCallEnded(
+                    callId = regRemoved.callId,
+                    phoneNumber = regRemoved.phoneNumber,
+                    callerName = regRemoved.callerName,
+                    isAiHandled = regRemoved.isAiHandled,
+                    disconnectInfo = disconnectInfo,
+                    durationSec = regRemoved.computeDurationSec()
+                )
+            }
             refreshMultiCallState(context)
             JarvisInCallService.refreshCallNotification()
         }
@@ -555,6 +830,7 @@ object TelecomCallCoordinator {
 
     /**
      * One-way synchronization of real Telecom `CallAudioState` into UI state (never loops back).
+     * Records user's pre-AI Bluetooth/Wired/Earpiece route so Take Over restores it accurately.
      */
     fun syncAudioStateFromTelecom(audioState: CallAudioState) {
         val cur = _currentCall.value ?: return
@@ -575,9 +851,17 @@ object TelecomCallCoordinator {
                 add(AudioRouteMode.SPEAKER)
             }
         }
+        val nextPreAiRoute = if (!cur.isAiHandled && activeRoute != AudioRouteMode.SPEAKER) {
+            activeRoute
+        } else if (cur.preAiAudioRoute !in supported) {
+            resolveRestoredHumanRoute(cur.preAiAudioRoute, supported)
+        } else {
+            cur.preAiAudioRoute
+        }
         _currentCall.value = cur.copy(
             isMuted = audioState.isMuted,
             audioRoute = activeRoute,
+            preAiAudioRoute = nextPreAiRoute,
             supportedAudioRoutes = supported
         )
     }
@@ -592,7 +876,11 @@ object TelecomCallCoordinator {
         autoAnswerFailsafeJob = scope.launch {
             for (remaining in delaySec downTo 1) {
                 val cur = _currentCall.value
-                if (cur == null || cur.callId != callId || cur.state != CallLifecycleState.INCOMING_RINGING) {
+                if (cur == null ||
+                    cur.callId != callId ||
+                    cur.state != CallLifecycleState.INCOMING_RINGING ||
+                    cur.callingMode == JarvisCallingMode.SMART_DIAL_AND_ANNOUNCE
+                ) {
                     return@launch
                 }
                 _currentCall.value = cur.copy(
@@ -603,7 +891,11 @@ object TelecomCallCoordinator {
             }
 
             val cur = _currentCall.value
-            if (cur == null || cur.callId != callId || cur.state != CallLifecycleState.INCOMING_RINGING) {
+            if (cur == null ||
+                cur.callId != callId ||
+                cur.state != CallLifecycleState.INCOMING_RINGING ||
+                cur.callingMode == JarvisCallingMode.SMART_DIAL_AND_ANNOUNCE
+            ) {
                 return@launch
             }
 
@@ -619,7 +911,11 @@ object TelecomCallCoordinator {
             )
 
             val afterCheck = _currentCall.value
-            if (afterCheck == null || afterCheck.callId != callId || afterCheck.state != CallLifecycleState.INCOMING_RINGING) {
+            if (afterCheck == null ||
+                afterCheck.callId != callId ||
+                afterCheck.state != CallLifecycleState.INCOMING_RINGING ||
+                afterCheck.callingMode == JarvisCallingMode.SMART_DIAL_AND_ANNOUNCE
+            ) {
                 return@launch
             }
 
@@ -651,24 +947,35 @@ object TelecomCallCoordinator {
         val nativeCall = nativeCalls[cur.callId] ?: nativeCalls.values.firstOrNull() ?: return false
 
         val isAi = if (cur.isEmergencyBypass) false else answeredByJarvisAi
-        val targetSpeaker = enableSpeaker || isAi
+        val targetRoute = if (enableSpeaker || isAi) {
+            AudioRouteMode.SPEAKER
+        } else {
+            resolveRestoredHumanRoute(cur.preAiAudioRoute, cur.supportedAudioRoutes)
+        }
 
+        // If AI takes the call, ensure Dialer never holds AudioRecord open
+        if (isAi && cur.callingMode == JarvisCallingMode.FULL_AI_ASSISTANT &&
+            CallRecorderEngine.activeSession.value != null
+        ) {
+            CallRecorderEngine.stopRecording(context, wasAiHandledOverride = false)
+        }
+
+        CallSessionRegistry.markAiHandled(cur.callId, isAi, cur.callingMode)
         _currentCall.value = cur.copy(
             isAiHandled = isAi,
             aiAutoAnswerCountdownSec = null,
             aiStatusBanner = if (isAi) "JARVIS AI Answering on Speakerphone..." else null
         )
 
-        if (isAi) {
-            if (!JarvisBridgeService.isBridgeConnected.value) {
-                JarvisBridgeService.broadcastDiscoveryPing(context)
-            }
-            JarvisBridgeService.notifyAiHandoverRequested(cur.callId, cur.phoneNumber, cur.callerName)
-        }
-
         try {
             nativeCall.answer(VideoProfile.STATE_AUDIO_ONLY)
-            setAudioRoute(context, if (targetSpeaker) AudioRouteMode.SPEAKER else AudioRouteMode.EARPIECE)
+            applyAiAudioRouteWithSettleGuard(context, targetRoute, forceIfAlready = false)
+            if (isAi) {
+                if (!JarvisBridgeService.isBridgeConnected.value) {
+                    JarvisBridgeService.broadcastDiscoveryPing(context)
+                }
+                JarvisBridgeService.notifyAiHandoverRequested(cur.callId, cur.phoneNumber, cur.callerName)
+            }
             JarvisInCallService.refreshCallNotification()
             return true
         } catch (e: Exception) {
@@ -685,7 +992,9 @@ object TelecomCallCoordinator {
         _currentCall.value = cur.copy(
             aiStatusBanner = when {
                 cur.isEmergencyBypass -> "Emergency Bypass — Direct Human Audio"
-                effectiveAi -> "JARVIS AI Active on Speakerphone"
+                effectiveAi && cur.callingMode == JarvisCallingMode.FULL_AI_ASSISTANT ->
+                    "JARVIS AI Active • Dual-Track Audio Managed by JARVIS"
+                effectiveAi -> "JARVIS Announce Active"
                 else -> null
             }
         )
@@ -693,13 +1002,14 @@ object TelecomCallCoordinator {
         startCallDurationTimer(callId)
 
         val settings = PhoneDataRepository.getInstance(context).settings.value
-        val shouldAutoRecord = when (settings.recordingMode) {
-            RecordingMode.AUTO_ALL_CALLS -> true
-            RecordingMode.AUTO_AI_CALLS -> effectiveAi
-            RecordingMode.MANUAL_ONLY -> false
-        }
+        val shouldRecordInDialer = shouldDialerRecordActiveCall(
+            recordingMode = settings.recordingMode,
+            isAiHandled = effectiveAi,
+            callingMode = cur.callingMode,
+            isManualTrigger = false
+        )
 
-        if (shouldAutoRecord && CallRecorderEngine.activeSession.value == null) {
+        if (shouldRecordInDialer && CallRecorderEngine.activeSession.value == null) {
             CallRecorderEngine.startRecording(
                 context = context,
                 callId = cur.callId,
@@ -707,7 +1017,8 @@ object TelecomCallCoordinator {
                 phoneNumber = cur.phoneNumber,
                 callType = if (cur.isIncoming) "INCOMING" else "OUTGOING",
                 aiHandled = effectiveAi,
-                format = settings.recordingFormat
+                format = settings.recordingFormat,
+                simSlot = cur.simSlot
             )
         }
 
@@ -723,26 +1034,23 @@ object TelecomCallCoordinator {
     fun handoverToJarvisAi(context: Context) {
         val cur = _currentCall.value ?: return
         if (cur.isEmergencyBypass) return
+        postTakeoverRecordJob?.cancel()
 
-        setAudioRoute(context, AudioRouteMode.SPEAKER)
-        val settings = PhoneDataRepository.getInstance(context).settings.value
-        if (settings.recordingMode != RecordingMode.MANUAL_ONLY && CallRecorderEngine.activeSession.value == null) {
-            CallRecorderEngine.startRecording(
-                context = context,
-                callId = cur.callId,
-                callerName = cur.callerName,
-                phoneNumber = cur.phoneNumber,
-                callType = if (cur.isIncoming) "INCOMING" else "OUTGOING",
-                aiHandled = true,
-                format = settings.recordingFormat
-            )
+        // Zero-Contention Rule: if Dialer was recording directly, release mic before handing call to FULL_AI_ASSISTANT
+        if (cur.callingMode == JarvisCallingMode.FULL_AI_ASSISTANT &&
+            CallRecorderEngine.activeSession.value != null
+        ) {
+            CallRecorderEngine.stopRecording(context, wasAiHandledOverride = true)
         }
+
+        applyAiAudioRouteWithSettleGuard(context, AudioRouteMode.SPEAKER, forceIfAlready = false)
 
         val bridgeLinked = JarvisBridgeService.isBridgeConnected.value
         if (!bridgeLinked) {
             JarvisBridgeService.broadcastDiscoveryPing(context)
         }
 
+        CallSessionRegistry.markAiHandled(cur.callId, true, cur.callingMode)
         _currentCall.value = cur.copy(
             isAiHandled = true,
             audioRoute = AudioRouteMode.SPEAKER,
@@ -758,37 +1066,119 @@ object TelecomCallCoordinator {
         JarvisInCallService.refreshCallNotification()
     }
 
-    fun userManualTakeoverFromAi(context: Context) {
-        val cur = _currentCall.value ?: return
-        setAudioRoute(context, AudioRouteMode.EARPIECE)
+    /**
+     * `<150ms` Manual Take Over (triggered by Dialer button OR AIDL/Broadcast `AI_TAKEOVER`).
+     * Notifies `com.jarvis.assistant` immediately, restores pre-AI Bluetooth/Wired/Earpiece route
+     * cleanly without fighting speakerphone, and respects user Auto-Record settings AFTER the 150ms
+     * mic release window completes.
+     */
+    fun userManualTakeoverFromAi(context: Context, requestedCallId: String? = null): Boolean {
+        val cur = _currentCall.value ?: return false
+        if (!requestedCallId.isNullOrBlank() && cur.callId != requestedCallId) {
+            JarvisBridgeService.appendLog(
+                "FAILSAFE",
+                "Ignored stale takeover for $requestedCallId (active=${cur.callId})"
+            )
+            return false
+        }
+
+        val restoredRoute = resolveRestoredHumanRoute(cur.preAiAudioRoute, cur.supportedAudioRoutes)
+        CallSessionRegistry.markAiHandled(cur.callId, false, cur.callingMode)
 
         _currentCall.value = cur.copy(
             isAiHandled = false,
-            audioRoute = AudioRouteMode.EARPIECE,
-            aiStatusBanner = "Human Control Restored • Switched to Earpiece"
+            audioRoute = restoredRoute,
+            aiStatusBanner = "Human Control Restored • Switched to ${restoredRoute.label}"
         )
 
+        // 1. Immediately command JARVIS AI Assistant to drop mic / audio capture (`<150ms` target)
         JarvisBridgeService.notifyUserManualTakeover(cur.callId)
         JarvisBridgeService.notifyCallStateChanged(cur.callId, "ACTIVE_HUMAN_TAKEOVER", cur.phoneNumber, false)
+
+        // 2. Restore user's pre-AI route cleanly (Bluetooth -> Headset -> Earpiece)
+        setAudioRoute(context, restoredRoute)
         JarvisInCallService.refreshCallNotification()
+
+        // 3. Respect user Auto-Record setting ONLY AFTER 150ms mic-release handoff completes
+        postTakeoverRecordJob?.cancel()
+        val targetCallId = cur.callId
+        postTakeoverRecordJob = scope.launch {
+            delay(AI_HANDOFF_SETTLE_MS)
+            val latest = _currentCall.value ?: return@launch
+            if (latest.callId != targetCallId || latest.isAiHandled) return@launch
+            if (latest.state != CallLifecycleState.ACTIVE) return@launch
+
+            val settings = PhoneDataRepository.getInstance(context).settings.value
+            val shouldRecordHumanCall = shouldDialerRecordActiveCall(
+                recordingMode = settings.recordingMode,
+                isAiHandled = false,
+                callingMode = latest.callingMode,
+                isManualTrigger = false
+            )
+            if (shouldRecordHumanCall && CallRecorderEngine.activeSession.value == null) {
+                CallRecorderEngine.startRecording(
+                    context = context,
+                    callId = latest.callId,
+                    callerName = latest.callerName,
+                    phoneNumber = latest.phoneNumber,
+                    callType = if (latest.isIncoming) "INCOMING" else "OUTGOING",
+                    aiHandled = false,
+                    format = settings.recordingFormat,
+                    simSlot = latest.simSlot
+                )
+            }
+        }
+        return true
     }
 
-    fun rejectOrDisconnectCall(context: Context, callId: String? = null, quickSmsReply: String? = null): Boolean {
+    fun rejectOrDisconnectCall(
+        context: Context,
+        callId: String? = null,
+        quickSmsReply: String? = null,
+        enforceCallIdMatch: Boolean = false
+    ): Boolean {
         provisionalBindJob?.cancel()
         val cur = _currentCall.value
         if (cur == null) {
+            if (enforceCallIdMatch && !callId.isNullOrBlank()) {
+                val matchedCall = nativeCalls[callId] ?: return false
+                try {
+                    matchedCall.disconnect()
+                } catch (_: Exception) {}
+                nativeCalls.remove(callId)
+                CallSessionRegistry.remove(callId)
+                if (nativeCalls.isEmpty()) JarvisInCallService.dismissCallNotification(context)
+                return true
+            }
             val strayCall = nativeCalls.values.firstOrNull()
             if (strayCall != null) {
                 try {
                     strayCall.disconnect()
                 } catch (_: Exception) {}
                 nativeCalls.clear()
+                callToDeterministicId.clear()
             }
+            CallSessionRegistry.clearAll()
             JarvisInCallService.dismissCallNotification(context)
             return strayCall != null
         }
 
-        if (callId != null && cur.callId != callId && !cur.callId.startsWith("pending_") && nativeCalls.containsKey(callId)) {
+        if (enforceCallIdMatch && !callId.isNullOrBlank() && cur.callId != callId) {
+            val secondaryTarget = nativeCalls[callId]
+            if (secondaryTarget == null) {
+                JarvisBridgeService.appendLog(
+                    "FAILSAFE",
+                    "Ignored stale endCall($callId); current call is ${cur.callId}"
+                )
+                return false
+            }
+        }
+
+        if (!callId.isNullOrBlank() &&
+            cur.callId != callId &&
+            !cur.callId.startsWith("pending_") &&
+            nativeCalls.containsKey(callId)
+        ) {
             val targetCall = nativeCalls[callId]
             if (targetCall != null) {
                 try {
@@ -807,6 +1197,11 @@ object TelecomCallCoordinator {
 
         val nativeCall = nativeCalls[cur.callId] ?: nativeCalls.values.firstOrNull()
         if (nativeCall != null) {
+            CallSessionRegistry.transitionState(cur.callId, CallLifecycleState.DISCONNECTING)
+            _currentCall.value = cur.copy(
+                state = CallLifecycleState.DISCONNECTING,
+                aiStatusBanner = "Disconnecting..."
+            )
             try {
                 if (cur.state == CallLifecycleState.INCOMING_RINGING) {
                     nativeCall.reject(!quickSmsReply.isNullOrBlank(), quickSmsReply)
@@ -816,17 +1211,24 @@ object TelecomCallCoordinator {
             } catch (e: Exception) {
                 Log.w(TAG, "Telecom disconnect error: ${e.message}")
                 nativeCalls.remove(cur.callId)
-                finalizeAndClearCallSession(context, cur)
+                CallSessionRegistry.remove(cur.callId)
+                finalizeAndClearCallSession(context, cur, CallDisconnectInfo())
             }
         } else {
-            finalizeAndClearCallSession(context, cur)
+            CallSessionRegistry.remove(cur.callId)
+            finalizeAndClearCallSession(context, cur, CallDisconnectInfo())
         }
         return true
     }
 
-    private fun finalizeAndClearCallSession(context: Context, cur: ActiveCallSession) {
+    private fun finalizeAndClearCallSession(
+        context: Context,
+        cur: ActiveCallSession,
+        disconnectInfo: CallDisconnectInfo
+    ) {
         provisionalBindJob?.cancel()
         autoAnswerFailsafeJob?.cancel()
+        postTakeoverRecordJob?.cancel()
         callTimerJob?.cancel()
         unregisterFlipToSilenceSensor()
         try {
@@ -842,12 +1244,16 @@ object TelecomCallCoordinator {
             else -> "OUTGOING"
         }
 
+        val exactDurationSec = cur.connectedAtMs?.let { anchor ->
+            ((System.currentTimeMillis() - anchor) / 1000L).toInt().coerceAtLeast(cur.elapsedSec)
+        } ?: cur.elapsedSec
+
         scope.launch {
             PhoneDataRepository.getInstance(context).recordCallLogEntry(
                 callId = cur.callId,
                 callerName = cur.callerName,
                 phoneNumber = cur.phoneNumber,
-                durationSec = cur.elapsedSec,
+                durationSec = exactDurationSec,
                 callType = finalType,
                 simSlot = cur.simSlot,
                 aiHandled = cur.isAiHandled,
@@ -855,14 +1261,20 @@ object TelecomCallCoordinator {
             )
         }
 
-        JarvisBridgeService.notifyCallStateChanged(
+        // Triple-Guard Teardown broadcast + AIDL callback
+        JarvisBridgeService.notifyCallEnded(
             callId = cur.callId,
-            state = "DISCONNECTED",
             phoneNumber = cur.phoneNumber,
-            isAiHandled = cur.isAiHandled
+            callerName = cur.callerName,
+            isAiHandled = cur.isAiHandled,
+            disconnectInfo = disconnectInfo,
+            durationSec = exactDurationSec
         )
 
-        _currentCall.value = null
+        if (_currentCall.value?.callId == cur.callId) {
+            _currentCall.value = null
+        }
+
         val anyRemainingLive = nativeCalls.values.any {
             CallNotificationDecisionEngine.isLiveCallState(extractTelecomState(it))
         }
@@ -882,8 +1294,26 @@ object TelecomCallCoordinator {
         return true
     }
 
+    private fun applyAiAudioRouteWithSettleGuard(
+        context: Context,
+        route: AudioRouteMode,
+        forceIfAlready: Boolean
+    ) {
+        val cur = _currentCall.value
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (!forceIfAlready && cur?.audioRoute == route) {
+            return
+        }
+        if (!forceIfAlready && (nowElapsed - lastAiRouteChangeElapsedMs) < AI_HANDOFF_SETTLE_MS) {
+            return
+        }
+        lastAiRouteChangeElapsedMs = nowElapsed
+        setAudioRoute(context, route)
+    }
+
     fun setAudioRoute(context: Context, route: AudioRouteMode): Boolean {
         val cur = _currentCall.value
+        if (cur?.audioRoute == route) return true
         try {
             @Suppress("DEPRECATION")
             activeInCallService?.setAudioRoute(route.telecomRoute)
@@ -894,7 +1324,11 @@ object TelecomCallCoordinator {
             }
         } catch (_: Exception) {}
         if (cur != null) {
-            _currentCall.value = cur.copy(audioRoute = route)
+            val nextPreAi = if (!cur.isAiHandled && route != AudioRouteMode.SPEAKER) route else cur.preAiAudioRoute
+            _currentCall.value = cur.copy(
+                audioRoute = route,
+                preAiAudioRoute = nextPreAi
+            )
         }
         return true
     }
@@ -903,17 +1337,14 @@ object TelecomCallCoordinator {
         val cur = _currentCall.value ?: return false
         val nativeCall = nativeCalls[cur.callId] ?: return false
         val nextHold = !cur.isOnHold
-        try {
+        return try {
             if (nextHold) nativeCall.hold() else nativeCall.unhold()
+            true
         } catch (_: Exception) {
-            return false
+            false
         }
-        return true
     }
 
-    /**
-     * Swaps between two genuine active/holding Android Telecom calls.
-     */
     fun swapRealCalls(): Boolean {
         val cur = _currentCall.value ?: return false
         val primary = nativeCalls[cur.callId] ?: return false
@@ -938,9 +1369,6 @@ object TelecomCallCoordinator {
         }
     }
 
-    /**
-     * Merges two real Android Telecom calls into a genuine carrier 3-way conference call.
-     */
     fun mergeConferenceCall(): Boolean {
         val cur = _currentCall.value ?: return false
         val primary = nativeCalls[cur.callId] ?: return false
@@ -1030,12 +1458,15 @@ object TelecomCallCoordinator {
 
     fun toggleRecordingForCurrentCall(context: Context): Boolean {
         val cur = _currentCall.value ?: return false
+        val settings = PhoneDataRepository.getInstance(context).settings.value
+        if (cur.isAiHandled && cur.callingMode == JarvisCallingMode.FULL_AI_ASSISTANT) {
+            return false
+        }
         val activeRec = CallRecorderEngine.activeSession.value
         return if (activeRec != null) {
             CallRecorderEngine.stopRecording(context, wasAiHandledOverride = cur.isAiHandled)
             false
         } else {
-            val format = PhoneDataRepository.getInstance(context).settings.value.recordingFormat
             CallRecorderEngine.startRecording(
                 context = context,
                 callId = cur.callId,
@@ -1043,7 +1474,8 @@ object TelecomCallCoordinator {
                 phoneNumber = cur.phoneNumber,
                 callType = if (cur.isIncoming) "INCOMING" else "OUTGOING",
                 aiHandled = cur.isAiHandled,
-                format = format
+                format = settings.recordingFormat,
+                simSlot = cur.simSlot
             )
         }
     }
@@ -1052,10 +1484,14 @@ object TelecomCallCoordinator {
         val cur = _currentCall.value
         val rec = CallRecorderEngine.activeSession.value
         val obj = JSONObject()
-        if (cur == null) {
+        if (cur == null || cur.state == CallLifecycleState.DISCONNECTED || cur.state == CallLifecycleState.IDLE) {
             obj.put("hasActiveCall", false)
             obj.put("state", "IDLE")
+            obj.put("callId", "")
         } else {
+            val liveElapsed = cur.connectedAtMs?.let { anchor ->
+                ((System.currentTimeMillis() - anchor) / 1000L).toInt().coerceAtLeast(cur.elapsedSec)
+            } ?: cur.elapsedSec
             obj.put("hasActiveCall", true)
             obj.put("callId", cur.callId)
             obj.put("phoneNumber", cur.phoneNumber)
@@ -1063,6 +1499,7 @@ object TelecomCallCoordinator {
             obj.put("simSlot", cur.simSlot)
             obj.put("carrierLabel", cur.carrierLabel)
             obj.put("state", cur.state.name)
+            obj.put("callingMode", cur.callingMode.wireValue)
             obj.put("isIncoming", cur.isIncoming)
             obj.put("isAiHandled", cur.isAiHandled)
             obj.put("isEmergencyBypass", cur.isEmergencyBypass)
@@ -1070,7 +1507,8 @@ object TelecomCallCoordinator {
             obj.put("isMuted", cur.isMuted)
             obj.put("isOnHold", cur.isOnHold)
             obj.put("audioRoute", cur.audioRoute.name)
-            obj.put("elapsedSec", cur.elapsedSec)
+            obj.put("connectedAtMs", cur.connectedAtMs ?: 0L)
+            obj.put("elapsedSec", liveElapsed)
             obj.put("isRecording", rec != null)
             obj.put("recordingFilePath", rec?.file?.absolutePath ?: "")
         }
@@ -1092,7 +1530,8 @@ object TelecomCallCoordinator {
             Call.STATE_DIALING, Call.STATE_CONNECTING -> CallLifecycleState.DIALING_OUTGOING
             Call.STATE_ACTIVE -> CallLifecycleState.ACTIVE
             Call.STATE_HOLDING -> CallLifecycleState.HOLDING
-            Call.STATE_DISCONNECTED, Call.STATE_DISCONNECTING -> CallLifecycleState.DISCONNECTED
+            Call.STATE_DISCONNECTING -> CallLifecycleState.DISCONNECTING
+            Call.STATE_DISCONNECTED -> CallLifecycleState.DISCONNECTED
             else -> CallLifecycleState.DIALING_OUTGOING
         }
     }
@@ -1100,7 +1539,10 @@ object TelecomCallCoordinator {
     private fun resolveSimSlotForCall(call: Call): Int {
         val handle = call.details?.accountHandle ?: return 1
         val slots = DeviceTelephonyController.profile.value.simSlots
-        return slots.find { it.accountHandle == handle }?.slotNumber ?: 1
+        slots.find { it.accountHandle == handle }?.let { return it.slotNumber }
+        val handleId = handle.id.orEmpty()
+        slots.find { handleId.contains(it.subscriptionId.toString()) }?.let { return it.slotNumber }
+        return 1
     }
 
     private fun startCallDurationTimer(callId: String) {

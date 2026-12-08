@@ -1,5 +1,8 @@
 package com.rupam.jarvis.phone.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
@@ -29,6 +32,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.HealthAndSafety
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Palette
@@ -38,21 +42,27 @@ import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.SimCard
 import androidx.compose.material.icons.rounded.SortByAlpha
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Voicemail
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,23 +75,32 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.theme.JarvisTheme
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.PlusJakartaSansFamily
+import com.rupam.jarvis.phone.BridgeConnectionStatus
 import com.rupam.jarvis.phone.CallRecorderEngine
+import com.rupam.jarvis.phone.CallSessionRegistry
 import com.rupam.jarvis.phone.DeviceTelephonyProfile
+import com.rupam.jarvis.phone.JarvisBridgeClient
 import com.rupam.jarvis.phone.JarvisBridgeService
+import com.rupam.jarvis.phone.JarvisCallingMode
 import com.rupam.jarvis.phone.RecordingFormat
 import com.rupam.jarvis.phone.RecordingMode
+import com.rupam.jarvis.phone.TelecomCallCoordinator
 import com.rupam.jarvis.phone.data.BlockedNumberEntity
 import com.rupam.jarvis.phone.data.CallerIdAnnouncementMode
 import com.rupam.jarvis.phone.data.ContactNameFormat
 import com.rupam.jarvis.phone.data.ContactSortOrder
 import com.rupam.jarvis.phone.data.JarvisPhoneSettings
 import com.rupam.jarvis.phone.data.JarvisThemeMode
+import com.rupam.jarvis.phone.data.JarvisVaultSyncManager
 import com.rupam.jarvis.phone.data.TtyAccessibilityMode
+import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsAndBridgeScreen(
     settings: JarvisPhoneSettings,
@@ -101,8 +120,12 @@ fun SettingsAndBridgeScreen(
 ) {
     val palette = JarvisTheme.colors
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val isBridgeConnected by JarvisBridgeService.isBridgeConnected.collectAsStateWithLifecycle()
     val connectedClientPkg by JarvisBridgeService.connectedClientPackage.collectAsStateWithLifecycle()
+    val bridgeTelemetry by JarvisBridgeClient.telemetry.collectAsStateWithLifecycle()
+    val vaultDiagnostics by JarvisVaultSyncManager.diagnostics.collectAsStateWithLifecycle()
+    val isVaultRepairing by JarvisVaultSyncManager.isRepairing.collectAsStateWithLifecycle()
     val auditLogs by JarvisBridgeService.auditLogs.collectAsStateWithLifecycle()
 
     var tokenDraft by remember(settings.pairingToken) { mutableStateOf(settings.pairingToken) }
@@ -110,6 +133,7 @@ fun SettingsAndBridgeScreen(
     var voicemailDraft by remember(settings.customVoicemailNumber) { mutableStateOf(settings.customVoicemailNumber) }
     var newBlockNumber by remember { mutableStateOf("") }
     var showBridgeLog by remember { mutableStateOf(false) }
+    var showSelfDiagnosticsSheet by remember { mutableStateOf(false) }
 
     var editingQuickResponseIndex by remember { mutableIntStateOf(-1) }
     var quickResponseDraft by remember { mutableStateOf("") }
@@ -220,23 +244,80 @@ fun SettingsAndBridgeScreen(
                     SettingsSectionHeader(
                         icon = Icons.Rounded.Hub,
                         title = "JARVIS Voice Bridge",
-                        tint = palette.terracotta
+                        tint = palette.teal
                     )
 
+                    val effectiveStatus = when {
+                        isBridgeConnected -> BridgeConnectionStatus.CONNECTED
+                        else -> bridgeTelemetry.status
+                    }
+                    val statusBg = when (effectiveStatus) {
+                        BridgeConnectionStatus.CONNECTED -> palette.tealSoft
+                        BridgeConnectionStatus.RECONNECTING -> palette.amberSoft
+                        BridgeConnectionStatus.DISCONNECTED -> palette.terracottaSoft
+                    }
+                    val statusFg = when (effectiveStatus) {
+                        BridgeConnectionStatus.CONNECTED -> palette.tealDark
+                        BridgeConnectionStatus.RECONNECTING -> palette.amberDark
+                        BridgeConnectionStatus.DISCONNECTED -> palette.terracottaDark
+                    }
                     ClayBadgePill(
-                        text = if (isBridgeConnected) "Connected" else "Listening",
+                        text = effectiveStatus.label,
                         icon = Icons.Rounded.Hub,
-                        backgroundColor = if (isBridgeConnected) palette.emeraldSoft else palette.recessed,
-                        textColor = if (isBridgeConnected) palette.emeraldDark else palette.textSecondary
+                        backgroundColor = statusBg,
+                        textColor = statusFg
                     )
                 }
 
-                if (isBridgeConnected && !connectedClientPkg.isNullOrBlank()) {
+                val boundPkgDisplay = connectedClientPkg ?: bridgeTelemetry.discoveredAssistantPackage
+                if (!boundPkgDisplay.isNullOrBlank()) {
+                    val pingSuffix = bridgeTelemetry.lastPingLatencyMs?.let { " • Ping ${it}ms" }.orEmpty()
                     Text(
-                        text = "Bound client: $connectedClientPkg",
+                        text = "Assistant: $boundPkgDisplay$pingSuffix",
                         fontFamily = JetBrainsMonoFamily,
                         fontSize = 11.5.sp,
-                        color = palette.emeraldDark
+                        color = palette.tealDark
+                    )
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "JARVIS Calling Mode",
+                        fontFamily = PlusJakartaSansFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.5.sp,
+                        color = palette.textPrimary
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        JarvisCallingMode.entries.forEach { mode ->
+                            val selected = settings.jarvisCallingMode == mode
+                            ClayBadgePill(
+                                text = mode.label,
+                                icon = Icons.Rounded.RecordVoiceOver,
+                                backgroundColor = if (selected) palette.teal else palette.recessed,
+                                textColor = if (selected) palette.onAccent else palette.textPrimary,
+                                modifier = Modifier
+                                    .testTag("calling_mode_${mode.name.lowercase()}")
+                                    .clickable {
+                                        TelecomCallCoordinator.updateCallingMode(context, mode)
+                                    }
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (settings.jarvisCallingMode == JarvisCallingMode.FULL_AI_ASSISTANT) {
+                            "Full AI Assistant handles AI calls exclusively on speakerphone & records dual-track WAV in JARVIS."
+                        } else {
+                            "Smart Dial & Announce never auto-answers incoming calls; lets you answer manually while announcing callers."
+                        },
+                        fontFamily = PlusJakartaSansFamily,
+                        fontSize = 11.5.sp,
+                        color = palette.textSecondary
                     )
                 }
 
@@ -352,17 +433,31 @@ fun SettingsAndBridgeScreen(
                     }
                 }
 
-                TactileClayPillButton(
-                    text = "Broadcast Discovery Beacon",
-                    icon = Icons.Rounded.Hub,
-                    containerColor = palette.terracottaSoft,
-                    contentColor = palette.terracottaDark,
-                    onClick = {
-                        JarvisBridgeService.broadcastDiscoveryPing(context)
-                    },
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    testTag = "broadcast_discovery_beacon_button"
-                )
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TactileClayPillButton(
+                        text = "Broadcast Ping",
+                        icon = Icons.Rounded.Hub,
+                        containerColor = palette.tealSoft,
+                        contentColor = palette.tealDark,
+                        onClick = {
+                            JarvisBridgeClient.measurePingLatency(context)
+                        },
+                        modifier = Modifier.weight(1f),
+                        testTag = "broadcast_discovery_beacon_button"
+                    )
+                    TactileClayPillButton(
+                        text = "Self-Diagnostics",
+                        icon = Icons.Rounded.HealthAndSafety,
+                        containerColor = palette.surface,
+                        contentColor = palette.textPrimary,
+                        onClick = { showSelfDiagnosticsSheet = true },
+                        modifier = Modifier.weight(1f),
+                        testTag = "open_self_diagnostics_button"
+                    )
+                }
             }
         }
 
@@ -1205,11 +1300,181 @@ fun SettingsAndBridgeScreen(
                     }
                 )
             },
-            dismissButton = {
+                    dismissButton = {
                 TextButton(onClick = { editingQuickResponseIndex = -1 }) {
                     Text("Cancel", color = palette.textSecondary)
                 }
             }
+        )
+    }
+
+    if (showSelfDiagnosticsSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val systemCallCount = TelecomCallCoordinator.activeInCallService?.snapshotLiveSystemCallIds()?.size ?: 0
+        val registryCount = CallSessionRegistry.snapshotAll().size
+        val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val hasPhoneState = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+        val hasCallPhone = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+        val hasNotif = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        val hasBt = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+
+        ModalBottomSheet(
+            onDismissRequest = { showSelfDiagnosticsSheet = false },
+            sheetState = sheetState,
+            containerColor = palette.canvas
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "Bridge & Audio Self-Diagnostics",
+                    fontFamily = PlusJakartaSansFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 19.sp,
+                    color = palette.textPrimary
+                )
+
+                SculptedClayCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    cornerRadius = 20.dp,
+                    contentPadding = PaddingValues(14.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Telecom & System Roles",
+                            fontFamily = PlusJakartaSansFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = palette.terracottaDark
+                        )
+                        DiagnosticKvLine("ROLE_DIALER", if (isDefaultDialer) "GRANTED" else "MISSING", isDefaultDialer)
+                        DiagnosticKvLine("ROLE_CALL_SCREENING", if (isCallScreeningRoleHeld) "GRANTED" else "MISSING", isCallScreeningRoleHeld)
+                        DiagnosticKvLine("Unrestricted Battery", if (isBatteryUnrestricted) "ALLOWED" else "OPTIMIZED", isBatteryUnrestricted)
+                        DiagnosticKvLine("Live System Calls / Registry", "$systemCallCount / $registryCount", systemCallCount == registryCount)
+                    }
+                }
+
+                SculptedClayCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    cornerRadius = 20.dp,
+                    contentPadding = PaddingValues(14.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Runtime Permissions Matrix",
+                            fontFamily = PlusJakartaSansFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = palette.tealDark
+                        )
+                        DiagnosticKvLine("RECORD_AUDIO", if (hasMic) "OK" else "DENIED", hasMic)
+                        DiagnosticKvLine("READ_PHONE_STATE", if (hasPhoneState) "OK" else "DENIED", hasPhoneState)
+                        DiagnosticKvLine("CALL_PHONE", if (hasCallPhone) "OK" else "DENIED", hasCallPhone)
+                        DiagnosticKvLine("POST_NOTIFICATIONS", if (hasNotif) "OK" else "DENIED", hasNotif)
+                        DiagnosticKvLine("BLUETOOTH_CONNECT", if (hasBt) "OK" else "DENIED", hasBt)
+                    }
+                }
+
+                SculptedClayCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    cornerRadius = 20.dp,
+                    contentPadding = PaddingValues(14.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "JARVIS AIDL Bridge & Ping",
+                            fontFamily = PlusJakartaSansFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = palette.tealDark
+                        )
+                        val activeStatus = if (isBridgeConnected) BridgeConnectionStatus.CONNECTED else bridgeTelemetry.status
+                        DiagnosticKvLine("Bridge Status", activeStatus.label, activeStatus == BridgeConnectionStatus.CONNECTED)
+                        DiagnosticKvLine("Installed Assistant", bridgeTelemetry.discoveredAssistantPackage ?: "Not found", bridgeTelemetry.isAssistantInstalled)
+                        DiagnosticKvLine("Ping Latency", bridgeTelemetry.lastPingLatencyMs?.let { "${it} ms" } ?: "-- ms", bridgeTelemetry.lastPingLatencyMs != null)
+                        DiagnosticKvLine("Ring-Buffer Queue", "${bridgeTelemetry.queuedEventCount} event(s)", bridgeTelemetry.queuedEventCount == 0)
+
+                        TactileClayPillButton(
+                            text = "Ping Bridge Now",
+                            icon = Icons.Rounded.Speed,
+                            containerColor = palette.teal,
+                            contentColor = palette.onAccent,
+                            onClick = { JarvisBridgeClient.measurePingLatency(context) },
+                            modifier = Modifier.fillMaxWidth(),
+                            testTag = "diagnostics_ping_now_button"
+                        )
+                    }
+                }
+
+                SculptedClayCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    cornerRadius = 20.dp,
+                    contentPadding = PaddingValues(14.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Dual-Vault Integrity Audit",
+                            fontFamily = PlusJakartaSansFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = palette.amberDark
+                        )
+                        DiagnosticKvLine("DB Recordings", "${vaultDiagnostics.dbTotalCount} (JARVIS ${vaultDiagnostics.jarvisCount} / Direct ${vaultDiagnostics.directCount})", true)
+                        DiagnosticKvLine("Valid / Corrupt / Missing", "${vaultDiagnostics.validCount} / ${vaultDiagnostics.corruptCount} / ${vaultDiagnostics.missingFileCount}", vaultDiagnostics.corruptCount == 0 && vaultDiagnostics.missingFileCount == 0)
+                        DiagnosticKvLine("Providers Discovered", if (vaultDiagnostics.discoveredProviders.isEmpty()) "None" else vaultDiagnostics.discoveredProviders.joinToString(), vaultDiagnostics.discoveredProviders.isNotEmpty())
+
+                        TactileClayPillButton(
+                            text = if (isVaultRepairing) "Repairing & Syncing..." else "Repair & Resync Vault",
+                            icon = Icons.Rounded.Sync,
+                            containerColor = palette.terracotta,
+                            contentColor = palette.onAccent,
+                            onClick = {
+                                if (!isVaultRepairing) {
+                                    scope.launch { JarvisVaultSyncManager.repairAndResyncVault(context) }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            testTag = "diagnostics_repair_vault_button"
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticKvLine(
+    label: String,
+    value: String,
+    isHealthy: Boolean
+) {
+    val palette = JarvisTheme.colors
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            fontFamily = PlusJakartaSansFamily,
+            fontSize = 12.sp,
+            color = palette.textSecondary,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = value,
+            fontFamily = JetBrainsMonoFamily,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 11.5.sp,
+            color = if (isHealthy) palette.tealDark else palette.terracottaDark
         )
     }
 }

@@ -94,6 +94,7 @@ import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.PlusJakartaSansFamily
 import com.rupam.jarvis.phone.CallPlacementResult
 import com.rupam.jarvis.phone.DeviceTelephonyController
+import com.rupam.jarvis.phone.JarvisBridgeClient
 import com.rupam.jarvis.phone.JarvisBridgeService
 import com.rupam.jarvis.phone.JarvisInCallService
 import com.rupam.jarvis.phone.TelecomCallCoordinator
@@ -128,6 +129,8 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         DeviceTelephonyController.refresh(applicationContext)
+        JarvisBridgeService.setAppContext(applicationContext)
+        JarvisBridgeClient.initializeAndScheduleReconnect(applicationContext)
         JarvisBridgeService.broadcastDiscoveryPing(applicationContext)
 
         val initialDialNumber = intent?.data?.schemeSpecificPart
@@ -259,6 +262,9 @@ fun JarvisPhoneMainApp(initialDialNumber: String? = null) {
             add(Manifest.permission.RECORD_AUDIO)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 add(Manifest.permission.ANSWER_PHONE_CALLS)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_CONNECT)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
@@ -808,7 +814,7 @@ private fun UnifiedDialerSearchBar(
                     modifier = Modifier
                         .size(8.dp)
                         .clip(CircleShape)
-                        .background(if (isBridgeConnected) palette.emerald else palette.textMuted.copy(alpha = 0.55f))
+                        .background(if (isBridgeConnected) palette.teal else palette.textMuted.copy(alpha = 0.55f))
                         .clickable { onOpenSettings() }
                 )
 
@@ -910,14 +916,14 @@ private fun UnifiedDialerSearchBar(
                                     text = "JARVIS Voice Bridge",
                                     fontFamily = PlusJakartaSansFamily,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = palette.emeraldDark
+                                    color = palette.tealDark
                                 )
                             },
                             leadingIcon = {
                                 Icon(
                                     imageVector = Icons.Rounded.Hub,
                                     contentDescription = "JARVIS Voice Bridge",
-                                    tint = palette.emerald
+                                    tint = palette.teal
                                 )
                             },
                             onClick = {

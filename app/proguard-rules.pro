@@ -1,21 +1,25 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# Preserve AIDL binder interfaces across R8/ProGuard optimization
+-keep class com.rupam.jarvis.bridge.** { *; }
+-keep interface com.rupam.jarvis.bridge.** { *; }
+-keepclassmembers class * implements com.rupam.jarvis.bridge.IJarvisPhoneBridge { *; }
+-keepclassmembers class * implements com.rupam.jarvis.bridge.IJarvisBridgeCallback { *; }
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Preserve Room entities, DAOs, and generated database classes
+-keep class * extends androidx.room.RoomDatabase
+-keep @androidx.room.Entity class * { *; }
+-keep @androidx.room.Dao interface * { *; }
+-keep class com.rupam.jarvis.phone.data.** { *; }
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Preserve Telecom Services, BroadcastReceivers, ContentProviders & FileProvider
+-keep class com.rupam.jarvis.phone.JarvisInCallService { *; }
+-keep class com.rupam.jarvis.phone.JarvisCallScreeningService { *; }
+-keep class com.rupam.jarvis.phone.JarvisBridgeService { *; }
+-keep class com.rupam.jarvis.phone.JarvisBridgeBroadcastReceiver { *; }
+-keep class com.rupam.jarvis.phone.CallNotificationActionReceiver { *; }
+-keep class com.rupam.jarvis.phone.RecordingsContentProvider { *; }
+-keep class androidx.core.content.FileProvider { *; }
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Preserve Kotlin metadata and Coroutine runtime classes
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+-keep class kotlin.Metadata { *; }
+-keepclassmembers class kotlinx.coroutines.** { *; }
